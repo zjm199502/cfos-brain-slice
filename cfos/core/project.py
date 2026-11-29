@@ -995,68 +995,82 @@ class Project:
     # ---------- 结果 ----------
     # v0.8.1 起结果文件改用紧凑格式（见 core/contours.py），换了文件名：
     # 旧版本软件（比如“恢复到安装时的版本”之后）看不懂新格式，换名可以让它当作“还没识别”，而不是出错。
+    # v1.0.4 起改为 npz + JSON（见 core/result_store.py），不再用 pickle；旧的 .pkl 结果照样能读，读到时顺手转换。
     def cells_path(self, image: ImageEntry) -> Path:
+        from .result_store import SUFFIX
+        return self.results_dir / f"{image.key}_cells{SUFFIX}"
+
+    def _v2_cells_path(self, image: ImageEntry) -> Path:
         return self.results_dir / f"{image.key}_cells.v2.pkl"
 
     def _old_cells_path(self, image: ImageEntry) -> Path:
         return self.results_dir / f"{image.key}_cells.pkl"
+
+    def cells_paths(self, image: ImageEntry) -> list[Path]:
+        """所有可能的结果文件，新格式在前。"""
+        return [self.cells_path(image), self._v2_cells_path(image), self._old_cells_path(image)]
 
     def has_cells(self, image: ImageEntry) -> bool:
         if image.changed_outlines:
             from .workflow_status import current_cell_summary
             summary = current_cell_summary(self, image)
             return bool(summary and summary[0])
-        return self.cells_path(image).exists() or self._old_cells_path(image).exists()
-
-    @staticmethod
-    def _dump(p: Path, obj):
-        import pickle
-        tmp = p.with_suffix(".tmp")
-        with open(tmp, "wb") as f:
-            pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
-        tmp.replace(p)
+        return any(p.exists() for p in self.cells_paths(image))
 
     def save_cells(self, image: ImageEntry, df: pd.DataFrame):
-        from .contours import pack
+        from . import result_store
         from .workflow_status import save_cell_summary
         path = self.cells_path(image)
         df.attrs["result_outlines"] = {name: key for name,key in image.changed_outlines.items() if key}
-        self._dump(path, pack(df))
+        result_store.save(path, df)
         save_cell_summary(path, df)
-        old = self._old_cells_path(image)
-        if old.exists():
-            old.unlink()
+        for old in (self._v2_cells_path(image), self._old_cells_path(image)):
+            if old.exists():
+                old.unlink()
 
     # 每张脑片的原始识别结果（未按阈值筛选），用于中断后继续、改阈值后不重新识别
     def part_path(self, image: ImageEntry, section_name: str) -> Path:
+        from .result_store import SUFFIX
         d = self.results_dir / "parts" / image.key
         d.mkdir(parents=True, exist_ok=True)
-        return d / f"{section_name}.v2.pkl"
+        return d / f"{section_name}{SUFFIX}"
+
+    def _v2_part_path(self, image: ImageEntry, section_name: str) -> Path:
+        return self.results_dir / "parts" / image.key / f"{section_name}.v2.pkl"
 
     def _old_part_path(self, image: ImageEntry, section_name: str) -> Path:
         return self.results_dir / "parts" / image.key / f"{section_name}.pkl"
 
     def save_part(self, image: ImageEntry, section, signature: str, df: pd.DataFrame):
-        from .contours import pack
+        from . import result_store
         from .workflow_status import save_part_box
         path = self.part_path(image, section.name)
         outline = image.changed_outlines.get(section.name)
-        self._dump(path, {"signature": signature, "outline": outline,
-                          "bbox0": tuple(section.bbox0), **pack(df)})
+        result_store.save(path, df, {"signature": signature, "outline": outline, "bbox0": tuple(section.bbox0)})
         save_part_box(path, section.bbox0, outline)
-        old = self._old_part_path(image, section.name)
-        if old.exists():
-            old.unlink()
+        for old in (self._v2_part_path(image, section.name), self._old_part_path(image, section.name)):
+            if old.exists():
+                old.unlink()
 
     def load_part(self, image: ImageEntry, section, signature: str | None = None):
         import pickle
+        from . import result_store
         from .contours import normalize, unpack
-        p = self.part_path(image, section.name)
-        if not p.exists():
-            p = self._old_part_path(image, section.name)
-            if not p.exists():
-                return None
+        candidates = [self.part_path(image, section.name), self._v2_part_path(image, section.name),
+                      self._old_part_path(image, section.name)]
+        p = next((c for c in candidates if c.exists()), None)
+        if p is None:
+            return None
         try:
+            if p.name.endswith(result_store.SUFFIX):
+                extra = result_store.load_extra(p)
+                if extra.get("outline") != image.changed_outlines.get(section.name):
+                    return None
+                if tuple(extra.get("bbox0", ())) != tuple(section.bbox0):
+                    return None
+                if signature is not None and extra.get("signature") != signature:
+                    return None
+                return result_store.load(p)[0]
             with open(p, "rb") as f:
                 d = pickle.load(f)
             if d.get("outline") != image.changed_outlines.get(section.name):
@@ -1065,23 +1079,52 @@ class Project:
                 return None
             if signature is not None and d.get("signature") != signature:
                 return None
-            return unpack(d) if d.get("format") else normalize(d["cells"])
+            df = unpack(d) if d.get("format") else normalize(d["cells"])
+            try:   # 旧格式顺手转换成新格式（失败也不影响这次读取）
+                self.save_part(image, section, d.get("signature"), df)
+            except Exception:  # noqa: BLE001
+                from .log import log
+                log.exception("原始识别缓存转换为新格式失败：%s", p)
+            return df
         except (OSError, EOFError, pickle.UnpicklingError, ValueError, TypeError,
                 AttributeError, KeyError, IndexError, ImportError):
             return None
 
+    def _convert_cells(self, image: ImageEntry, df):
+        """把读到的旧 pickle 结果另存为新格式；写不了（只读盘等）就继续用旧文件。"""
+        from . import result_store
+        from .workflow_status import save_cell_summary
+        if df is None:
+            return
+        try:
+            path = self.cells_path(image)
+            result_store.save(path, df)
+            save_cell_summary(path, df)
+            for old in (self._v2_cells_path(image), self._old_cells_path(image)):
+                if old.exists():
+                    old.unlink()
+        except Exception:  # noqa: BLE001
+            from .log import log
+            log.exception("细胞结果转换为新格式失败：%s", image.key)
+
     def load_cells(self, image: ImageEntry) -> pd.DataFrame | None:
         import pickle
+        from . import result_store
         from .contours import normalize, unpack
         p = self.cells_path(image)
         if p.exists():
-            with open(p, "rb") as f:
-                df = unpack(pickle.load(f))
+            df = result_store.load(p)[0]
         else:
-            p = self._old_cells_path(image)
-            if not p.exists():
-                return None
-            df = normalize(pd.read_pickle(p))
+            p = self._v2_cells_path(image)
+            if p.exists():
+                with open(p, "rb") as f:
+                    df = unpack(pickle.load(f))
+            else:
+                p = self._old_cells_path(image)
+                if not p.exists():
+                    return None
+                df = normalize(pd.read_pickle(p))
+            self._convert_cells(image, df)
         stale = image.stale_result_names(df.attrs.get("result_outlines", {}))
         if not stale:
             return df
