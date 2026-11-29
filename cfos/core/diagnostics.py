@@ -24,9 +24,9 @@ def _versions() -> dict:
             try:
                 out[p] = metadata.version(p)
             except Exception:  # noqa: BLE001
-                pass
+                from .log import swallowed; swallowed()
     except Exception:  # noqa: BLE001
-        pass
+        from .log import swallowed; swallowed()
     return out
 
 
@@ -56,19 +56,19 @@ def system_info() -> dict:
         du = psutil.disk_usage(str(Path.home()))
         info["主目录所在磁盘"] = f"剩余 {du.free / 2**30:.1f} GB / 共 {du.total / 2**30:.1f} GB"
     except Exception:  # noqa: BLE001
-        pass
+        from .log import swallowed; swallowed()
     try:
         from .cpu import describe
         info["CPU 使用"] = describe()
     except Exception:  # noqa: BLE001
-        pass
+        from .log import swallowed; swallowed()
     try:
         from . import cellpose4
         from .gpu_devices import gpu_names
         info["系统显卡"] = list(gpu_names())
         info["Cellpose 4 推理设备"] = cellpose4.backend_text()
     except Exception:  # noqa: BLE001
-        pass
+        from .log import swallowed; swallowed()
     for k in ("TF_ENABLE_ONEDNN_OPTS", "CFOS_MAX_CORES", "CFOS_WORKERS", "CFOS_NET", "OMP_NUM_THREADS"):
         if os.environ.get(k) is not None:
             info.setdefault("环境变量", {})[k] = os.environ[k]
@@ -119,7 +119,7 @@ def make_bundle(project=None, out_dir: Path | None = None, note: str = "") -> Pa
         try:
             h.flush()
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("电脑和软件信息.json", json.dumps(system_info(), ensure_ascii=False, indent=2, default=str))
         if note:

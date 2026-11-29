@@ -150,7 +150,7 @@ def cached_intensity_sums(slide: Slide, section: Section, lab, hemi, ds, reg, re
         if d.get("signature") == sig:
             return d["sums"]
     except Exception:  # noqa: BLE001  没有缓存或缓存损坏时重新计算
-        pass
+        from .log import swallowed; swallowed('没有缓存或缓存损坏时重新计算')
     out = region_intensity_sums(slide, section, R.orient(lab, reg.orientation), R.orient(hemi, reg.orientation), ds,
                                 unmix_model=unmix_model)
     try:

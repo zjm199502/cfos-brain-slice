@@ -72,7 +72,7 @@ def section_qc_image(project: Project, im, sl, s, df) -> Image.Image:
             arr[b] = (arr[b] * 0.5 + 0.5 * 220).astype(np.uint8)
             img = Image.fromarray(arr); dr = ImageDraw.Draw(img)
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
     # 细胞
     from .coloc import nucleus_channel
     nuc = nucleus_channel(names)

@@ -345,7 +345,7 @@ def _reset_pool():
         try:
             _POOL.shutdown(wait=False, cancel_futures=True)
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
     _POOL = None
 
 

@@ -204,7 +204,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
             from napari.qt import get_stylesheet
             self.setStyleSheet(get_stylesheet("dark"))
         except Exception:  # noqa: BLE001
-            pass
+            from ..core.log import swallowed; swallowed()
         self._add_lessons()
         from .canvas_transform import CanvasTransform
         self.canvas_tools = CanvasTransform(self)
@@ -1024,7 +1024,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         try:
             self._sync_detection_panel()
         except Exception:  # noqa: BLE001  面板还没建好时忽略
-            pass
+            from ..core.log import swallowed; swallowed('面板还没建好时忽略')
 
     # ================================================================ 看图
     def _on_image_changed(self, idx):
@@ -1737,7 +1737,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
             try:
                 self.image_layers[c].colormap = self.ch_cmap(c)
             except Exception:  # noqa: BLE001
-                pass
+                from ..core.log import swallowed; swallowed()
         for layer in list(self.viewer.layers):
             nm = self.project.channel_names[c] if c < len(self.project.channel_names) else None
             if layer in self.cell_rings.layers and layer.metadata.get("cell_channel") == c:

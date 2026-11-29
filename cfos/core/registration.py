@@ -451,7 +451,7 @@ def _itk():
                 from .cpu import budget
                 itk.MultiThreaderBase.SetGlobalDefaultNumberOfThreads(budget())
             except Exception:  # noqa: BLE001
-                pass
+                from .log import swallowed; swallowed()
             _ITK["itk"] = itk
     return _ITK["itk"]
 
@@ -462,7 +462,7 @@ def preload_elastix():
         try:
             _itk()
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
     if "itk" not in _ITK:
         threading.Thread(target=run, name="preload-elastix", daemon=True).start()
 
