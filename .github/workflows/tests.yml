@@ -1,0 +1,52 @@
+# 常规测试：每次推送和 PR 都在 Linux 上跑核心单元测试和两个界面冒烟测试（无 GPU、无 Cellpose/TensorFlow）。
+# 发布用的 Mac 包校验仍在 verify-macos-release.yml。
+name: tests
+
+on:
+  push:
+    branches: [main, "claude/**", "codex/**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"   # 与安装包里的 Python 相同
+          cache: pip
+      - name: System libraries for Qt
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q xvfb libegl1 libgl1 libxkbcommon-x11-0 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-keysyms1 libxcb-shape0 libxcb-xinerama0 libxcb-randr0 libxcb-render-util0 libxcb-image0 \
+            libdbus-1-3 libfontconfig1 fonts-noto-cjk
+      - name: Python packages
+        run: |
+          python -m pip install -U pip
+          pip install numpy scipy pandas scikit-image tifffile imagecodecs zarr openpyxl matplotlib \
+            PySide6 "napari[pyside6]" itk-elastix h5py networkx onnxruntime pyarrow pytest
+      - name: Unit tests
+        # 以下测试针对已经删除或改写的旧接口（StarDist 时代的 refilter/rebuild、accel._status、
+        # 等分图块前的读图框），需要单独重写，暂不在这里运行：
+        run: |
+          python -m pytest -q tests/test_*.py \
+            --ignore=tests/test_cellpose_pipeline.py \
+            --ignore=tests/test_refilter_preservation.py \
+            --ignore=tests/test_onnx_device_inference.py \
+            --deselect tests/test_detection_review.py::DetectionReview::test_dark_tile_trace_survives_project_cache \
+            --deselect tests/test_efi_scan.py::EfiScanTests::test_banded_means_at_native_resolution
+      - name: GUI smoke tests
+        run: |
+          xvfb-run -a python tests/run.py tests/landmark_gui_smoke.py "$RUNNER_TEMP/landmark"
+          xvfb-run -a python tests/run.py tests/registration_review_gui_smoke.py "$RUNNER_TEMP/review"

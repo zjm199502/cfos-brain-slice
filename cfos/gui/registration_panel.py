@@ -5,7 +5,7 @@ from ..core.atlas_choice import has_registration
 from ..core.reg_confidence import CHECK_BELOW
 import numpy as np
 from .layout import fit_window
-from qtpy.QtCore import Qt, QTimer
+from qtpy.QtCore import QObject, Qt, QTimer, Signal
 from qtpy.QtGui import QKeySequence
 from qtpy.QtWidgets import (
     QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QListWidget, QPushButton, QShortcut,
@@ -17,7 +17,7 @@ from ..core.atlas import load_atlas, region_boundaries
 from ..core.atlas_contours import registration_paths
 from ..core.edge_drag import deform_paths, is_fine
 from ..core.coloc import nucleus_channel
-from ..core.regions import _thumb_geometry
+from ..core.regions import thumb_shape
 from .atlas_outline import set_outline_paths
 
 # 滑块：(属性名, 显示名, 最小, 最大, 每格的值, 单位)
@@ -31,6 +31,62 @@ SLIDERS = [
     ("shift_x", "左右移动", -150, 150, 0.002, ""),
     ("shift_y", "上下移动", -150, 150, 0.002, ""),
 ]
+
+
+def _contours(reg, W, H, warp, pixel_um):
+    """脑区标签图 + 平滑轮廓线（较慢，约 0.5–1 秒）；可以在后台线程里算。"""
+    lab, hemi = R.label_maps(reg, W, H, warp)
+    lab_t, hemi_t = R.orient(lab, reg.orientation), R.orient(hemi, reg.orientation)
+    return {"lab": lab_t, "hemi": hemi_t, "bnd": region_boundaries(lab_t),
+            "paths": registration_paths(reg, W, H, warp, pixel_um)}
+
+
+class _ContourPool(QObject):
+    """在一个后台线程里计算脑区轮廓；算好后（在界面线程）发 ready 信号。结果保留最近 CACHE 张脑片。"""
+    ready = Signal(object)
+    CACHE = 8
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        from concurrent.futures import ThreadPoolExecutor
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cfos-contours")
+        self._pending = set()
+        self.results = {}
+
+    def get(self, key):
+        hit = self.results.pop(key, None)
+        if hit is not None:
+            self.results[key] = hit   # 最近使用的放到最后
+        return hit
+
+    def put(self, key, value):
+        self.results[key] = value
+        while len(self.results) > self.CACHE:
+            self.results.pop(next(iter(self.results)))
+
+    def submit(self, key, reg, W, H, warp, pixel_um):
+        if key in self.results or key in self._pending:
+            return
+        self._pending.add(key)
+
+        def run():
+            try:
+                value = _contours(reg, W, H, warp, pixel_um)
+            except Exception as exc:  # noqa: BLE001
+                from ..core.log import log
+                log.exception("后台计算脑区轮廓失败")
+                value = exc
+            self.ready.emit((key, value))
+
+        self._pool.submit(run)
+
+    def finish(self, key, value):
+        self._pending.discard(key)
+        if not isinstance(value, Exception):
+            self.put(key, value)
+
+    def clear(self):
+        self.results.clear()
 
 
 def big_button(text):
@@ -64,7 +120,7 @@ class RegistrationMixin:
         self.reg_sec_combo = QComboBox(); self.reg_sec_combo.currentIndexChanged.connect(self._reg_section_changed)
         row.addWidget(self.reg_sec_combo, 1); L.addLayout(row)
         self.reg_status = QLabel(""); self.reg_status.setWordWrap(True); L.addWidget(self.reg_status)
-        self.reg_ok_btn = QPushButton("已检查，这张没问题（去掉 ⚠）"); self.reg_ok_btn.setVisible(False)
+        self.reg_ok_btn = QPushButton("已检查，这张没问题"); self.reg_ok_btn.setVisible(False)
         self.reg_ok_btn.clicked.connect(self._reg_mark_checked); L.addWidget(self.reg_ok_btn)
         self.reg_next_btn = QPushButton("下一张需要检查的 ▶")
         self.reg_next_btn.setToolTip("按配准可信度从低到高，跳到下一张还没检查过的脑片（所有图片）。\n"
@@ -145,6 +201,8 @@ class RegistrationMixin:
         self._reg_timer = QTimer(self); self._reg_timer.setSingleShot(True)
         self._reg_timer.timeout.connect(self._reg_redraw)
         self._reg_cache = {}
+        self._reg_contours = _ContourPool(self)
+        self._reg_contours.ready.connect(self._reg_contours_ready)
         self._reg_lab = None
         self._lm_on = False
         self._lm_pending = None
@@ -353,7 +411,7 @@ class RegistrationMixin:
         reg = R.Registration.from_dict(s.registration)
         key = (reg.fit_atlas, self.image.key, s.name, tuple(s.bbox0), reg.warp_file, reg.nonlinear)
         if key not in self._reg_cache:
-            ds, (H, W), _ = _thumb_geometry(self.slide, s)
+            ds, (H, W) = thumb_shape(self.slide, s)   # 只算尺寸，不读图（换脑片时更快）
             warp = None
             wp = R.warp_path(self.project.results_dir, self.image.key, s.name, reg)
             if reg.nonlinear and wp.exists():
@@ -396,7 +454,7 @@ class RegistrationMixin:
             self._reg_slider_label(key)
         for wdg in widgets:
             wdg.blockSignals(False)
-        self._reg_redraw()
+        self._reg_redraw(background=True)
         self._reg_draw_landmarks(s, reg)
 
     def _reg_slider_label(self, key):
@@ -444,8 +502,49 @@ class RegistrationMixin:
             self._lm_timer.start(450)   # 滑块停下后，标志点按新切面重新插值
 
     # ------------------------------------------------------------ 显示
-    def _reg_redraw(self):
+    def _reg_contour_key(self, s, reg, geometry):
+        ds, H, W, warp = geometry
+        plane = R.adjusted_plane(reg)
+        legacy = tuple(tuple(p) for p in reg.control_points if not is_fine(p))
+        return (id(self.project), reg.fit_atlas, self.image.key, s.name, W, H, ds, tuple(plane.to_list()), legacy,
+                reg.nonlinear, reg.orientation, id(warp) if warp is not None else None)
+
+    def _reg_prefetch(self, i):
+        """后台预先算好相邻两张脑片的轮廓，翻到它们时立即显示。"""
+        if self.image is None or self.slide is None:
+            return
+        for j in (i + 1, i - 1):
+            if not (0 <= j < len(self.image.sections)):
+                continue
+            s = self.image.sections[j]
+            if not s.enabled or not self._section_in_scope(self.image, s):
+                continue
+            reg = R.Registration.from_dict(s.registration)
+            if not reg.done:
+                continue
+            try:
+                geometry = self._reg_geometry(s)
+            except (OSError, ValueError):
+                continue
+            ds, H, W, warp = geometry
+            self._reg_contours.submit(self._reg_contour_key(s, reg, geometry), reg, W, H, warp,
+                                      ds * self.slide.pixel_size_um)
+
+    def _reg_contours_ready(self, item):
+        key, value = item
+        self._reg_contours.finish(key, value)
+        wanted = getattr(self, "_reg_waiting", None)
+        if wanted is not None and wanted == key:
+            self._reg_waiting = None
+            if isinstance(value, Exception):
+                self.reg_status.setText(str(value))
+            else:
+                self._reg_redraw()
+
+    def _reg_redraw(self, background=False):
+        """画当前脑片的脑区轮廓。background=True（换脑片时）：轮廓没算好就放到后台算，先显示图像，算好后再贴上。"""
         self._reg_timer.stop()
+        self._reg_waiting = None
         s, reg = self._reg_current()
         if s is None or not reg.done:
             if "脑区轮廓" in self.viewer.layers:
@@ -456,24 +555,34 @@ class RegistrationMixin:
             self._reg_bnd = None
             return
         try:
-            ds, H, W, warp = self._reg_geometry(s)
-            lab, hemi = R.label_maps(reg, W, H, warp)
+            geometry = self._reg_geometry(s)
+            ds, H, W, warp = geometry
+            key = self._reg_contour_key(s, reg, geometry)
+            hit = self._reg_contours.get(key)
+            if hit is None and background:
+                self._reg_lab = self._reg_bnd = None
+                if "脑区轮廓" in self.viewer.layers:
+                    self.viewer.layers["脑区轮廓"].visible = False   # 旧脑片的轮廓不要留在新脑片上
+                self.reg_status.setText("正在计算脑区边界…")
+                self.reg_status.setStyleSheet("")
+                self._reg_waiting = key
+                self._reg_contours.submit(key, reg, W, H, warp, ds * self.slide.pixel_size_um)
+                return
+            if hit is None:
+                hit = _contours(reg, W, H, warp, ds * self.slide.pixel_size_um)
+                self._reg_contours.put(key, hit)
         except (FileNotFoundError, ValueError) as exc:
             self._reg_lab = self._reg_bnd = None
             if "脑区轮廓" in self.viewer.layers:
                 self.viewer.layers.remove("脑区轮廓")
             self.reg_status.setText(str(exc))
             return
-        lab_t, hemi_t = R.orient(lab, reg.orientation), R.orient(hemi, reg.orientation)
-        self._reg_lab = (s, ds, lab_t, hemi_t)
-        self._reg_bnd = region_boundaries(lab_t)
+        lab_t = hit["lab"]
+        self._reg_lab = (s, ds, lab_t, hit["hemi"])
+        self._reg_bnd = hit["bnd"]
         plane = R.adjusted_plane(reg)
-        legacy = tuple(tuple(p) for p in reg.control_points if not is_fine(p))
-        key = (id(self.project), reg.fit_atlas, self.image.key, s.name, W, H, ds, tuple(plane.to_list()), legacy, reg.nonlinear)
-        cached = getattr(self, "_atlas_curves", None)
-        if cached is None or cached[0] != key or cached[1] is not warp:
-            self._atlas_curves = (key, warp, registration_paths(reg, W, H, warp, ds*self.slide.pixel_size_um))
-        paths = self._atlas_curves[2]
+        self._atlas_curves = (key, warp, hit["paths"])
+        paths = hit["paths"]
         for point in reg.control_points:
             if is_fine(point):
                 paths = deform_paths(paths, point, W, H)
@@ -491,6 +600,7 @@ class RegistrationMixin:
         else:
             ly = self.viewer.add_image(rgba, rgb=True, name="脑区轮廓", scale=sc, translate=tr,
                                        interpolation2d="linear", opacity=0.9)
+        ly.visible = True
         set_outline_paths(self.qt_viewer, ly, paths)
         for nm in ("标志点箭头", "标志点", "标志点（拖动中）"):
             if nm in self.viewer.layers:
@@ -511,6 +621,7 @@ class RegistrationMixin:
         self.reg_status.setStyleSheet("color: #c05a00;" if reg.warnings or low else "")
         self.reg_ok_btn.setVisible(bool(reg.warnings) or low)
         self._reg_update_next_button()
+        self._reg_prefetch(self.reg_sec_combo.currentIndex())
 
     def _reg_export_figure(self):
         if self.image is None:
