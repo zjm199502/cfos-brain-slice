@@ -145,6 +145,24 @@ w._reg_mark_checked(); pump(.3)
 assert "没有了" in w.reg_next_btn.text(), w.reg_next_btn.text()
 assert "已检查" in w.reg_status.text()
 
+# 配准总览：4 张小图，点一张跳过去；第二次打开用缓存
+from qtpy.QtWidgets import QToolButton  # noqa: E402
+w._reg_overview(); wait_task()
+dlg = w._reg_overview_dialog
+pump(.5)
+buttons = dlg.findChildren(QToolButton)
+assert len(buttons) == 4, len(buttons)
+assert len(list((p.results_dir / "reg_overview").glob("*.png"))) == 4
+dlg.grab().save(str(out / "reg_overview.png"))
+target = next(b for b in buttons if b.text().startswith(p.images[0].display_name) and "S02" in b.text())
+assert "已检查" in target.text(), target.text()
+target.click(); pump(.5); wait_contours()
+assert w.image is p.images[0] and w._reg_current()[0].name == "S02"
+cache = sorted(f.stat().st_mtime_ns for f in (p.results_dir / "reg_overview").glob("*.png"))
+w._reg_overview(); wait_task(); pump(.3)
+assert sorted(f.stat().st_mtime_ns for f in (p.results_dir / "reg_overview").glob("*.png")) == cache
+w._reg_overview_dialog.close()
+
 # 复查标记存进项目，重新打开后还在
 w.project.wait_saved() if hasattr(w.project, "wait_saved") else None
 p.save(); p.wait_saved()

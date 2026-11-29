@@ -126,6 +126,9 @@ class RegistrationMixin:
         self.reg_next_btn.setToolTip("按配准可信度从低到高，跳到下一张还没检查过的脑片（所有图片）。\n"
                                      "可信度由自动定位分数、外轮廓重合度、深部贴合是否通过、⚠ 原因和质量检查结果综合得出。")
         self.reg_next_btn.clicked.connect(self._reg_next_to_check); L.addWidget(self.reg_next_btn)
+        b = QPushButton("配准总览（所有脑片缩略图）…")
+        b.setToolTip("所有已配准脑片的小图：DAPI + 白色脑区边界 + 黄色图谱外轮廓。可信度低的标红/标橙，点一下跳到那张脑片。")
+        b.clicked.connect(self._reg_overview); L.addWidget(b)
 
         box = QGroupBox("整体调整"); f = QFormLayout(box)
         self.reg_orient = QComboBox(); self.reg_orient.addItems(["正放（背侧朝上）", "倒放（旋转 180°）"])
@@ -324,7 +327,10 @@ class RegistrationMixin:
             self.statusBar().showMessage("没有需要重点检查的脑片了（可信度都在 80 分以上，或已检查过）。", 8000)
             self._reg_update_next_button()
             return
-        key, name = queue[0]
+        self._reg_goto(*queue[0])
+
+    def _reg_goto(self, key, name):
+        """跳到某张图片的某张脑片（配准页）。"""
         idx = next((i for i, im in enumerate(self.project.images) if im.key == key), -1)
         if idx < 0:
             return
@@ -337,6 +343,72 @@ class RegistrationMixin:
             self.reg_sec_combo.setCurrentIndex(j)
         elif j >= 0:
             self._reg_section_changed(j)
+
+    def _reg_overview(self):
+        if self.project is None:
+            return
+        from ..core import reg_overview as RO
+        project = self.project
+        images = list(project.images)
+        if not any(s.enabled and has_registration(s.registration) for im in images for s in im.sections):
+            self.info("还没有已配准的脑片。")
+            return
+        nuc = nucleus_channel(project.channel_names)
+
+        def job(task):
+            return RO.previews(project, None, nuc, progress=task.report, cancelled=task.is_cancelled)
+
+        self.run_task(job, self._reg_overview_show, label="正在生成配准总览…")
+
+    def _reg_overview_show(self, paths):
+        from qtpy.QtCore import QSize
+        from qtpy.QtGui import QIcon, QPixmap
+        from qtpy.QtWidgets import QDialog, QGridLayout, QScrollArea, QToolButton
+        from ..core.reg_confidence import CHECK_BELOW
+        self._reg_conf = None
+        conf = self._reg_confidence()
+        dlg = QDialog(self); dlg.setWindowTitle("配准总览")
+        outer = QVBoxLayout(dlg)
+        top = QHBoxLayout()
+        sort = QCheckBox("按可信度从低到高排列"); top.addWidget(sort)
+        only = QCheckBox("只看需要检查的"); top.addWidget(only)
+        top.addStretch(1)
+        legend = QLabel("红框 = 可信度 < 60，橙框 = < 80，绿框 = 已检查；白线 = 脑区边界，黄线 = 图谱外轮廓")
+        legend.setWordWrap(True)
+        outer.addLayout(top); outer.addWidget(legend)
+        area = QScrollArea(); area.setWidgetResizable(True); outer.addWidget(area, 1)
+        order = [(im.key, s.name) for im in self.project.images for s in im.sections if (im.key, s.name) in paths]
+        names = {im.key: im.display_name for im in self.project.images}
+
+        def fill():
+            keys = list(order)
+            if only.isChecked():
+                keys = [k for k in keys if k in conf and not conf[k]["reviewed"] and conf[k]["score"] < CHECK_BELOW]
+            if sort.isChecked():
+                keys.sort(key=lambda k: conf.get(k, {}).get("score", 101))
+            host = QWidget(); grid = QGridLayout(host); grid.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+            cols = max(1, (area.viewport().width() - 20) // 290)
+            for n, k in enumerate(keys):
+                c = conf.get(k)
+                btn = QToolButton(); btn.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+                btn.setIcon(QIcon(QPixmap(str(paths[k])))); btn.setIconSize(QSize(260, 200))
+                score = "" if c is None else f"\n可信度 {c['score']}" + ("（已检查）" if c["reviewed"] else "")
+                btn.setText(f"{names.get(k[0], k[0])} · {k[1]}{score}")
+                if c is not None:
+                    btn.setToolTip("；".join(c["reasons"]) or "没有发现问题")
+                    color = ("#2e9d4f" if c["reviewed"] else "#d0312d" if c["score"] < 60
+                             else "#e08a00" if c["score"] < CHECK_BELOW else "transparent")
+                    btn.setStyleSheet(f"QToolButton {{ border: 3px solid {color}; padding: 2px; }}")
+                btn.clicked.connect(lambda _=False, k=k: (dlg.accept(), self._reg_goto(*k)))
+                grid.addWidget(btn, n // cols, n % cols)
+            if not keys:
+                grid.addWidget(QLabel("没有需要检查的脑片。"), 0, 0)
+            area.setWidget(host)
+
+        sort.toggled.connect(fill); only.toggled.connect(fill)
+        fit_window(dlg, 1240, 860)
+        dlg.show(); fill()
+        self._reg_overview_dialog = dlg
 
     def _reg_update_next_button(self):
         if self.project is None:
