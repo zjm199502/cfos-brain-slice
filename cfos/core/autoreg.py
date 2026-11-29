@@ -33,6 +33,16 @@ def fit_section(slide, section, nuc, results_dir, nonlinear, atlas, say=None, ca
     return reg
 
 
+def refit_workers(n_sections: int) -> int:
+    """同时贴合几张脑片：不超过允许的核数（总核数的一半），最多 3 张（每张约占几百 MB 内存）。
+    可用环境变量 CFOS_REFIT_WORKERS 改（1 = 逐张）。"""
+    import os
+    from .cpu import budget
+    env = os.environ.get("CFOS_REFIT_WORKERS")
+    n = int(env) if env and env.isdigit() else min(3, budget())
+    return max(1, min(n, n_sections))
+
+
 def run(project, targets, nuc, nonlinear=True, refine=True, unify=False, progress=None, cancelled=None, only=None, slides=None):
     """giRAff 逐张定位 → 同一动物按切片顺序联合定位前后位置（series.position_series）
     → 按海马细胞层比较前后位置、保持切片顺序（deep_refine.ap_profile + series.choose_ap）→ 非线性贴合。
@@ -86,14 +96,35 @@ def run(project, targets, nuc, nonlinear=True, refine=True, unify=False, progres
             reg.ap_auto = float(reg.ap_auto) + off
             reg.metrics = {**reg.metrics, "ap_profile": {**profiles[key], "chosen": off}}
     if nonlinear:
-        for k, (key, reg) in enumerate(new.items()):
+        def refit(key, reg):
             if cancelled and cancelled():
                 raise InterruptedError
-            say(k, len(new), f"正在贴合 {atlas} {key[1]}…")
             (image, mask, _), pixel_um = thumbs[key]
             # 已按细胞层选好前后位置的只再微调倾斜
             bounds = (0.0, 0.0) if key in chosen["offsets"] else joint["bounds"].get(key)
             R.refit_outline(reg, image, mask, project.results_dir, pixel_um, search_plane=True, ap_bounds=bounds)
+
+        n_jobs = refit_workers(len(new))
+        if n_jobs <= 1:
+            for k, (key, reg) in enumerate(new.items()):
+                say(k, len(new), f"正在贴合 {atlas} {key[1]}…")
+                refit(key, reg)
+        else:
+            # 多张脑片同时贴合（elastix 和 numpy 计算时不占 Python 全局锁）：4 核电脑上约快 1.5 倍。
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            R._itk()                    # 先在这里加载一次，避免各线程同时加载
+            deep_refine.nissl_volume()
+            say(0, len(new), f"正在贴合 {atlas}（{n_jobs} 张同时进行）…")
+            with ThreadPoolExecutor(n_jobs, thread_name_prefix="cfos-refit") as pool:
+                futures = {pool.submit(refit, key, reg): key for key, reg in new.items()}
+                try:
+                    for k, fut in enumerate(as_completed(futures), 1):
+                        fut.result()
+                        say(k, len(new), f"正在贴合 {atlas}：已完成 {futures[fut][1]}（{k}/{len(new)}）")
+                except BaseException:
+                    for f in futures:
+                        f.cancel()
+                    raise
     for key, reg in new.items():
         reg.warnings = list(reg.warnings) + joint["notes"].get(key, []) + chosen["notes"].get(key, [])
         if key in joint["notes"] or key in joint["bounds"]:
