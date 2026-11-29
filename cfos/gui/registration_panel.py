@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from ..core.atlas_choice import has_registration
+from ..core.reg_confidence import CHECK_BELOW
 import numpy as np
 from .layout import fit_window
 from qtpy.QtCore import Qt, QTimer
@@ -65,6 +66,10 @@ class RegistrationMixin:
         self.reg_status = QLabel(""); self.reg_status.setWordWrap(True); L.addWidget(self.reg_status)
         self.reg_ok_btn = QPushButton("已检查，这张没问题（去掉 ⚠）"); self.reg_ok_btn.setVisible(False)
         self.reg_ok_btn.clicked.connect(self._reg_mark_checked); L.addWidget(self.reg_ok_btn)
+        self.reg_next_btn = QPushButton("下一张需要检查的 ▶")
+        self.reg_next_btn.setToolTip("按配准可信度从低到高，跳到下一张还没检查过的脑片（所有图片）。\n"
+                                     "可信度由自动定位分数、外轮廓重合度、深部贴合是否通过、⚠ 原因和质量检查结果综合得出。")
+        self.reg_next_btn.clicked.connect(self._reg_next_to_check); L.addWidget(self.reg_next_btn)
 
         box = QGroupBox("整体调整"); f = QFormLayout(box)
         self.reg_orient = QComboBox(); self.reg_orient.addItems(["正放（背侧朝上）", "倒放（旋转 180°）"])
@@ -181,6 +186,7 @@ class RegistrationMixin:
                     im.status = f"已配准 {registered}/{len(enabled)} 张脑片"
             self.project.save(); self._refresh_images()
             self._reg_cache.clear()
+            self._reg_conf = None
             self._sync_registration_panel()
             n_warn = sum(1 for regs in res.values() for r in regs.values() if r.warnings)
             self.statusBar().showMessage(
@@ -196,12 +202,89 @@ class RegistrationMixin:
         return f"{s.name}（{'已配准' if reg.done else '未配准'}）"
 
     def _reg_reviewed(self, reg):
-        """手动调整过 = 已经看过这张脑片：去掉 ⚠。"""
+        """手动调整过 = 已经看过这张脑片：去掉 ⚠，并记为已复查（不再进入“需要检查”队列）。"""
+        from ..core.reg_confidence import mark_reviewed
+        if not (reg.metrics or {}).get("reviewed"):
+            mark_reviewed(reg)
+            self._reg_conf = None
         if reg.warnings:
             reg.warnings = []
+            self._reg_conf = None
             i = self.reg_sec_combo.currentIndex()
             if self.image is not None and 0 <= i < len(self.image.sections):
                 self.reg_sec_combo.setItemText(i, self._reg_combo_text(self.image.sections[i], reg))
+
+    # ------------------------------------------------------------ 可信度 / 复查队列
+    def _reg_confidence(self):
+        """整个项目的配准可信度（有缓存；配准结果变了时清空 self._reg_conf）。"""
+        from ..core import reg_confidence as RC
+        if self.project is None:
+            return {}
+        if getattr(self, "_reg_conf", None) is None:
+            self._reg_conf = RC.project_confidence(self.project)
+            self._reg_conf_base = RC.nmi_baseline(
+                R.Registration.from_dict(sec.registration) for im in self.project.images for sec in im.sections
+                if sec.enabled and has_registration(sec.registration))
+        return self._reg_conf
+
+    def _reg_section_confidence(self, s, reg):
+        """当前脑片的可信度：按最新的配准结果重新算（很快），并更新缓存里的这一项。"""
+        from ..core import reg_confidence as RC
+        conf = self._reg_confidence()
+        key = (self.image.key, s.name)
+        if key not in conf and not reg.done:
+            return None
+        base = getattr(self, "_reg_conf_base", None) or {}
+        try:
+            from ..core.quality import load_cache
+            misplaced = (load_cache(self.project, self.image).get(s.name) or {}).get("misplaced")
+        except Exception:  # noqa: BLE001
+            misplaced = None
+        conf[key] = RC.section_confidence(reg, base.get(reg.fit_atlas), misplaced)
+        return conf[key]
+
+    def _reg_queue(self):
+        from ..core import reg_confidence as RC
+        conf = self._reg_confidence()
+        order, n = {}, 0
+        for im in self.project.images:
+            if self._processing_scope is not None and im.key not in self._processing_scope:
+                continue
+            for s in im.sections:
+                if self._section_in_scope(im, s):
+                    order[(im.key, s.name)] = n; n += 1
+        return RC.review_queue({k: v for k, v in conf.items() if k in order}, order)
+
+    def _reg_next_to_check(self):
+        if self.project is None:
+            return
+        queue = self._reg_queue()
+        s, _ = self._reg_current()
+        here = (self.image.key, s.name) if s is not None and self.image is not None else None
+        queue = [k for k in queue if k != here]
+        if not queue:
+            self.statusBar().showMessage("没有需要重点检查的脑片了（可信度都在 80 分以上，或已检查过）。", 8000)
+            self._reg_update_next_button()
+            return
+        key, name = queue[0]
+        idx = next((i for i, im in enumerate(self.project.images) if im.key == key), -1)
+        if idx < 0:
+            return
+        if self.image is None or self.image.key != key:
+            self.image_combo.setCurrentIndex(idx)
+        if self.image is None or self.image.key != key:
+            return   # 原图打不开等情况
+        j = next((i for i, sec in enumerate(self.image.sections) if sec.name == name), -1)
+        if j >= 0 and j != self.reg_sec_combo.currentIndex():
+            self.reg_sec_combo.setCurrentIndex(j)
+        elif j >= 0:
+            self._reg_section_changed(j)
+
+    def _reg_update_next_button(self):
+        if self.project is None:
+            return
+        n = len(self._reg_queue())
+        self.reg_next_btn.setText(f"下一张需要检查的 ▶（还有 {n} 张）" if n else "下一张需要检查的 ▶（没有了）")
 
     def _reg_mark_checked(self):
         s, reg = self._reg_current()
@@ -230,6 +313,7 @@ class RegistrationMixin:
             self._reg_redraw()
 
     def _sync_registration_panel(self):
+        self._reg_conf = None   # 换图、自动配准、联合校正后重新汇总可信度
         if self.project is not None:
             self.reg_atlas.setCurrentIndex(self.reg_atlas.findData(self.project.registration_atlas))
         R.preload_elastix()    # 后台提前加载非线性贴合组件（首次约 10 秒），点“自动配准”时不用再等
@@ -414,11 +498,19 @@ class RegistrationMixin:
         ap = plane.ap_mm()
         txt = (f"{reg.status}；切片中心约在 Bregma {ap:+.2f} mm。"
                f"{' 已使用非线性贴合。' if reg.nonlinear and warp is not None else ''}")
+        conf = self._reg_section_confidence(s, reg) if s.enabled else None
+        low = conf is not None and conf["score"] < CHECK_BELOW and not conf["reviewed"]
+        if conf is not None:
+            txt += f"\n配准可信度 {conf['score']}/100" + ("（已检查）" if conf["reviewed"] else "")
+            other = [r for r in conf["reasons"] if r not in reg.warnings]
+            if other and not conf["reviewed"]:
+                txt += "：" + "；".join(other)
         if reg.warnings:
             txt += "\n⚠ 请重点检查这张脑片：" + "；".join(reg.warnings) + "。手动调整后 ⚠ 会自动消失；确认没问题可以点下面的“已检查”。"
         self.reg_status.setText(txt)
-        self.reg_status.setStyleSheet("color: #c05a00;" if reg.warnings else "")
-        self.reg_ok_btn.setVisible(bool(reg.warnings))
+        self.reg_status.setStyleSheet("color: #c05a00;" if reg.warnings or low else "")
+        self.reg_ok_btn.setVisible(bool(reg.warnings) or low)
+        self._reg_update_next_button()
 
     def _reg_export_figure(self):
         if self.image is None:
@@ -802,6 +894,8 @@ class RegistrationMixin:
             finally:
                 sl.close()
             report = R.refit_outline(reg, img, mask, project.results_dir, pixel_um)
+            from ..core.reg_confidence import mark_reviewed
+            mark_reviewed(reg)   # 用户自己点了重新贴合 = 已经在看这张脑片
             return reg, report
 
         def done(result):
