@@ -27,7 +27,7 @@ from ..core.export import export_excel, companion_dir
 from ..core.project import Project, ImageEntry, STANDARD_CHANNELS, DYE_LABELS, UNUSED_LABEL, EXPORT_HEMISPHERES
 from ..core.sections import Section, find_sections, contour_in_bbox
 from .processing_scope import ProcessingScopeMixin, ScopeDialog
-from .layout import fit_window, LayerSidebar, PanelScroll, ProjectLabel
+from .layout import fit_window, load_sizes, save_sizes, LayerSidebar, PanelScroll, ProjectLabel
 from .worker import Task
 from .registration_panel import RegistrationMixin
 from .groups_panel import GroupsMixin
@@ -105,7 +105,9 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         self.steps.setFont(f)
         fm = self.steps.fontMetrics()
         nav_width = max(fm.horizontalAdvance(s+"  ✓") for s in STEPS)+32
-        self.steps.setFixedWidth(nav_width)
+        # 步骤栏宽度可拖动调整（最窄能看到序号）
+        self._nav_width = nav_width
+        self.steps.setMinimumWidth(min(nav_width, fm.horizontalAdvance("⑨ 项目")+32))
         for s in STEPS:
             it = QListWidgetItem(s)
             it.setSizeHint(QSize(0, max(36, fm.height()+12)))
@@ -142,15 +144,19 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         # 图层列表和图层工具（选择、画矩形、删除等）
         self.qt_viewer.controls.hide()
         self.tools_scroll = LayerSidebar(self.qt_viewer.layers)
-        view_row = QHBoxLayout()
-        view_row.setContentsMargins(0, 0, 0, 0)
-        view_row.addWidget(self.tools_scroll)
-        view_column = QVBoxLayout()
+        # 图层框和看图区之间也是可拖动的分隔条
+        view_box = QWidget()
+        view_column = QVBoxLayout(view_box)
+        view_column.setContentsMargins(0, 0, 0, 0)
         view_column.addLayout(self._rotation_controls())
         view_column.addWidget(self.qt_viewer, 1)
-        view_row.addLayout(view_column, 1)
-        self.view_pane = QWidget()
-        self.view_pane.setLayout(view_row)
+        self.view_pane = QSplitter()
+        self.view_pane.setChildrenCollapsible(False)
+        self.view_pane.addWidget(self.tools_scroll)
+        self.view_pane.addWidget(view_box)
+        self.view_pane.setStretchFactor(0, 0)
+        self.view_pane.setStretchFactor(1, 1)
+        self.view_pane.splitterMoved.connect(lambda *_: self.tools_scroll.remember_width())
         self.split = QSplitter()
         self.split.setChildrenCollapsible(False)
         self.split.addWidget(self.steps)
@@ -160,7 +166,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         self.right_pane.addWidget(PanelScroll(self.monitor))
         self.right_pane.setCollapsible(0, False)
         self.right_pane.setStretchFactor(0, 4)
-        self.right_pane.setSizes([640, 225])
+        self.right_pane.setSizes(load_sizes("right_pane", 2) or [640, 225])
         self.split.addWidget(self.right_pane)
         self.split.setStretchFactor(1, 1)
 
@@ -222,6 +228,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         mode = "single" if width < 900 else "compact" if width < 1280 else "wide"
         if mode == self._layout_mode:
             return
+        self._save_split(self._layout_mode)
         self._layout_mode = mode
         self.navigation.setVisible(mode != "wide")
         self.steps.setVisible(mode == "wide")
@@ -229,11 +236,32 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         self._toggle_pane(self.pane_button.isChecked())
         if mode != "single":
             panel = min(590, max(545, int(width*.36)))
-            self.split.setSizes([self.steps.width() if mode == "wide" else 0,
-                                 max(1, width-panel-(self.steps.width() if mode == "wide" else 0)), panel])
+            nav = self._nav_width if mode == "wide" else 0
+            saved = load_sizes(f"split_{mode}", 3)
+            if saved:
+                # 上次手动拖动过的宽度：按比例放进当前窗口
+                if mode != "wide":
+                    saved[0] = 0
+                scale = max(1, width-8) / max(1, sum(saved))
+                saved = [int(v*scale) for v in saved]
+                self.split.setSizes(saved)
+            else:
+                self.split.setSizes([nav, max(1, width-panel-nav), panel])
+
+    def _save_split(self, mode):
+        """记住当前布局模式下各栏的宽度（手动拖动分隔条后的结果），下次启动照旧。"""
+        if mode in ("wide", "compact") and self.split.isVisible():
+            save_sizes(f"split_{mode}", self.split.sizes())
+
+    def _save_layout(self):
+        self._save_split(self._layout_mode)
+        if self.right_pane.isVisible():
+            save_sizes("right_pane", self.right_pane.sizes())
+        self.tools_scroll.save_layout()
 
     def _toggle_tools(self, checked):
         self.tools_scroll.setVisible(self._layout_mode == "wide" or checked)
+        self.tools_scroll.apply_width()
         self._place_detection_params()
 
     def _place_detection_params(self):
@@ -446,6 +474,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
             event.ignore()
             self._when_task_stops(self.close)
             return
+        self._save_layout()
         self.device_box.stop_preload()
         self._release_project()
         cellpose4.close()
