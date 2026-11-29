@@ -142,7 +142,7 @@ def run(report=None) -> tuple[bool, str, list]:
         try:
             ctx["slide"].close()
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
     ok = all(s.ok for s in steps)
     text = _format(steps, ok)
     try:
@@ -150,7 +150,7 @@ def run(report=None) -> tuple[bool, str, list]:
         (log_dir() / "自检结果.txt").write_text(text, encoding="utf-8")
         log.info("自检%s\n%s", "通过" if ok else "未通过", text)
     except Exception:  # noqa: BLE001
-        pass
+        from .log import swallowed; swallowed()
     return ok, text, steps
 
 

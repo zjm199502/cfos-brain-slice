@@ -111,6 +111,9 @@ def _cell_summary(path, size, mtime_ns):
     except (OSError, ValueError, TypeError, KeyError):
         pass
     try:
+        if path.name.endswith(".npz"):
+            from . import result_store
+            return _summarize(result_store.load(path, with_contours=False)[0])
         saved = pd.read_pickle(path)
         df = saved.get("cells") if isinstance(saved, dict) else saved
         return _summarize(df)
@@ -146,7 +149,11 @@ def _part_box(path, size, mtime_ns):
             return tuple(record["bbox0"]), record.get("outline")
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    saved = pd.read_pickle(path)
+    if path.name.endswith(".npz"):
+        from . import result_store
+        saved = result_store.load_extra(path)
+    else:
+        saved = pd.read_pickle(path)
     return tuple(saved["bbox0"]), saved.get("outline")
 
 
@@ -154,7 +161,7 @@ def _has_raw_result(project, image, section):
     if not section.name or any(c in section.name for c in "/\\:\x00"):
         return False
     directory = project.folder / "results" / "parts" / image.key
-    for suffix in (".v2.pkl", ".pkl"):
+    for suffix in (".v3.npz", ".v2.pkl", ".pkl"):
         path = directory / (section.name + suffix)
         if path.is_file():
             try:
@@ -168,7 +175,7 @@ def _has_raw_result(project, image, section):
 
 def current_cell_summary(project, image):
     """Read valid result names from the lightweight index, including old three-field indexes."""
-    for path in (project.cells_path(image), project._old_cells_path(image)):
+    for path in project.cells_paths(image):
         if path.is_file():
             stat = path.stat()
             summary = _cell_summary(path, stat.st_size, stat.st_mtime_ns)

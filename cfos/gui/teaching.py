@@ -187,17 +187,41 @@ class TeachingMixin:
         if i == 1:
             return all(im.sections for im in p.images)
         if i == 3 or i == 4:
-            return all(p.has_cells(im) for im in p.images)
+            return self._step_cached("cells", lambda: all(p.has_cells(im) for im in p.images))
         if i == 5:
             return bool(secs) and all(has_registration(s.registration) for s in secs)
         if i == 6:
             rows = p.sample_rows()
             return bool(rows) and all(r["动物"] and r["组别"] for r in rows)
         if i == 7:
-            return any(p.folder.glob("*.xlsx"))
+            return self._step_cached("xlsx", lambda: any(p.folder.glob("*.xlsx")))
         if i == 8:
-            return any((p.folder / "截图").glob("*.png")) or any((p.folder / "截图").glob("*.tif"))
+            return self._step_cached("figures", lambda: any((p.folder / "截图").glob("*.png"))
+                                     or any((p.folder / "截图").glob("*.tif")))
         return False
+
+    def _step_token(self):
+        """要扫描磁盘的打勾项只在这些东西变了时才重新检查：图片列表、结果文件夹、项目文件夹、截图文件夹
+        （在文件夹里新建、删除、替换文件都会改变文件夹的修改时间）。"""
+        p = self.project
+
+        def mtime(path):
+            try:
+                return path.stat().st_mtime_ns
+            except OSError:
+                return None
+        return (id(p), tuple((im.key, tuple(sorted(im.changed_outlines.items()))) for im in p.images),
+                mtime(p.folder), mtime(p.folder / "results"), mtime(p.folder / "截图"))
+
+    def _step_cached(self, name, compute):
+        token = self._step_token()
+        cache = self.__dict__.setdefault("_step_cache", {})
+        hit = cache.get(name)
+        if hit is not None and hit[0] == token:
+            return hit[1]
+        value = bool(compute())
+        cache[name] = (token, value)
+        return value
 
     def _refresh_step_marks(self):
         from .main_window import STEPS

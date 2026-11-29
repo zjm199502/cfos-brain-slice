@@ -440,7 +440,7 @@ def render_roi(project: Project, im: ImageEntry, sl: Slide, roi: dict, st: Figur
             inset = (ins, m, m)
             meta["inset"] = True
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
     if layers:
         meta["_layers"] = {"base": base, "regions": reg_layer, "inset": inset}
     if with_scale:
@@ -509,7 +509,7 @@ def _svg(img_no_bar: Image.Image, sb: dict, font_family="Arial, 'Microsoft YaHei
             stt = load_atlas().structures
             acr = dict(zip(stt["index"].astype(int), stt["acronym"].astype(str)))
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
         parts.append(f'<g id="region-outlines" fill="none" stroke-width="{reg["width"]}" stroke-linejoin="round">')
         for v, lines in reg["contours"].items():
             c = reg["color"] or reg["rgb_of"].get(int(v), (230, 230, 230))

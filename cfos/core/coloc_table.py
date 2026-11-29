@@ -8,7 +8,7 @@ from .coloc import merged_cells, summarize
 
 def image_signature(project, im, channel_names, require_nucleus):
     """汇总结果依赖的全部输入；细胞文件没变、脑片和排除区域没改时，签名不变，可以直接用缓存。"""
-    for path in (project.cells_path(im), project._old_cells_path(im)):
+    for path in project.cells_paths(im):
         try:
             st = path.stat()
         except OSError:

@@ -53,7 +53,7 @@ def default_ap_levels(project, n=6) -> list[float]:
                 try:
                     aps.append(round(R.adjusted_plane(R.Registration.from_dict(s.registration)).ap_mm() * 4) / 4)
                 except Exception:  # noqa: BLE001
-                    pass
+                    from .log import swallowed; swallowed()
     aps = sorted(set(aps), reverse=True)
     if len(aps) > n:
         aps = [aps[int(i)] for i in np.linspace(0, len(aps) - 1, n)]

@@ -380,7 +380,7 @@ def open_slide(path: str | Path, z_mode: str | None = None, *, scene_id: int | N
             elif int(unit) == 2:  # 英寸
                 px = 25400 / res
     except Exception:
-        pass
+        from .log import swallowed; swallowed()
     if tif.is_ome:
         m = re.search(r'PhysicalSizeX="([0-9.eE+-]+)"', tif.ome_metadata or "")
         if m:

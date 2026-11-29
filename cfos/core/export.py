@@ -402,7 +402,7 @@ def params_table(project: Project, section_summary=None) -> pd.DataFrame:
                  (f"{nm} 局部对比度下限（倍周围）", p.min_contrast if p.min_contrast else "不使用"),
                  (f"{nm} 识别前减背景半径 (µm)", p.bg_radius_um if p.bg_radius_um else "不减背景"),
                  (f"{nm} 识别前去卷积", f"是（模糊 {p.deconv_blur_um} µm，{p.deconv_iter} 次）" if p.deconv else "否")]
-    if section_summary is not None:
+    if section_summary is not None and {"图片", "脑片", _RESULT_TILE_COLUMN} <= set(section_summary.columns):
         recorded = section_summary[["图片", "脑片", _RESULT_TILE_COLUMN]]
         for image, section, size in recorded.itertuples(index=False, name=None):
             if size:
@@ -421,7 +421,7 @@ def params_table(project: Project, section_summary=None) -> pd.DataFrame:
                          f"人工 {a['人工计数']} 个，软件 {a['软件识别']} 个，配对 {a['配对成功']} 个；"
                          f"查准率 {a['查准率']:.1%}，查全率 {a['查全率']:.1%}，F1 {a['F1']:.3f}（配对距离 ≤ {MATCH_UM:g} µm）"))
     except Exception:  # noqa: BLE001
-        pass
+        from .log import swallowed; swallowed()
     rows += [("图片", im.path) for im in project.images]
     for im in project.images:
         if im.scene_id is not None:

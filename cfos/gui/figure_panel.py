@@ -256,7 +256,7 @@ class FigureMixin:
         try:
             layer.feature_defaults["name"] = ""   # 新画的框先没有名字，保存时自动编号
         except Exception:  # noqa: BLE001
-            pass
+            from ..core.log import swallowed; swallowed()
         layer.current_edge_color = LAYER_COLOR; layer.current_face_color = "transparent"
         layer.current_edge_width = lw
         return layer

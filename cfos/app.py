@@ -27,7 +27,7 @@ def _raise_priority():
         import psutil
         psutil.Process().nice(psutil.ABOVE_NORMAL_PRIORITY_CLASS)
     except Exception:  # noqa: BLE001
-        pass
+        from .core.log import swallowed; swallowed()
 
 
 def _splash():
@@ -96,7 +96,7 @@ def main():
                                  f"{friendly(e)}\n\n软件没有关闭，已保存的结果不受影响。\n"
                                  f"详细记录在：{log_dir()}")
         except Exception:  # noqa: BLE001
-            pass
+            from .core.log import swallowed; swallowed()
     sys.excepthook = excepthook
     app.setApplicationName(APP_NAME)
     app.setWindowIcon(app_icon())

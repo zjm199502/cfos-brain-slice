@@ -258,3 +258,45 @@ class ProjectSpacingTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ParallelRefitTest(unittest.TestCase):
+    """整批配准时多张脑片同时贴合：结果和逐张一样；出错或取消时整批停下。"""
+    def _run(self, workers, refit):
+        import os
+        from cfos.core import autoreg
+        ys = {f"S0{i}": 300 + i * STEP for i in range(1, 6)}
+        proj = project(list(ys.items()))
+        proj.section_spacing_um, proj.z_mode, proj.results_dir = 160., "max", "/nonexistent"
+        saved = autoreg.fit_section, R.section_thumbnail, R.refit_outline, R._itk, D.nissl_volume
+        autoreg.fit_section = lambda sl, sec, *a, **k: coronal(ys[sec.name])
+        R.section_thumbnail = lambda *a: (np.zeros((4, 4), np.uint8), np.ones((4, 4), bool), 16.)
+        R.refit_outline = refit
+        R._itk = D.nissl_volume = lambda: None
+        os.environ["CFOS_REFIT_WORKERS"] = str(workers)
+        try:
+            return autoreg.run(proj, proj.images, 0, nonlinear=True, slides={"src1": SimpleNamespace(pixel_size_um=.5)})
+        finally:
+            del os.environ["CFOS_REFIT_WORKERS"]
+            autoreg.fit_section, R.section_thumbnail, R.refit_outline, R._itk, D.nissl_volume = saved
+
+    def test_same_result_as_serial(self):
+        import threading
+        threads = set()
+
+        def refit(reg, image, mask, results_dir, pixel_um, search_plane=False, ap_bounds=None):
+            threads.add(threading.current_thread().name)
+            reg.nonlinear, reg.tilt_dv = True, round(R.adjusted_plane(reg).center()[1], 3)
+        serial = self._run(1, refit)["src1"]
+        self.assertEqual(len(threads), 1)
+        threads.clear()
+        parallel = self._run(3, refit)["src1"]
+        self.assertGreater(len(threads), 1)
+        self.assertEqual({k: r.tilt_dv for k, r in serial.items()}, {k: r.tilt_dv for k, r in parallel.items()})
+        self.assertTrue(all(r.nonlinear for r in parallel.values()))
+
+    def test_error_stops_batch(self):
+        def refit(reg, *a, **k):
+            raise ValueError("boom")
+        with self.assertRaises(ValueError):
+            self._run(3, refit)

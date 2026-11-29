@@ -146,13 +146,14 @@ def _part_files(project: Project, im: ImageEntry, name: str):
     if not _safe_name(name):
         return []
     d = _results(project) / "parts" / im.key
-    return [d / f"{name}.v2.pkl", d / f"{name}.pkl", d / f"{name}.v2.box.json", d / f"{name}.box.json",
-            d / f"{name}.v2.tmp", d / f"{name}.tmp"]
+    return [d / f"{name}.v3.npz", d / f"{name}.v2.pkl", d / f"{name}.pkl",
+            d / f"{name}.v3.box.json", d / f"{name}.v2.box.json", d / f"{name}.box.json",
+            d / f"{name}.v3.npz.tmp", d / f"{name}.v2.tmp", d / f"{name}.tmp"]
 
 
 def _cell_files(project: Project, im: ImageEntry):
-    new, old = project.cells_path(im), project._old_cells_path(im)
-    return [new, old, new.with_suffix(".progress.json"), old.with_suffix(".progress.json")]
+    paths = project.cells_paths(im)
+    return paths + [p.with_suffix(".progress.json") for p in paths]
 
 
 def _drop_cells(project: Project, im: ImageEntry, names: set[str], whole: bool, dry_run: bool):
@@ -238,12 +239,12 @@ def _clear_detect(project, targets, report, dry_run, include_manual):
         if whole:
             d = _results(project) / "parts" / im.key
             if d.is_dir():
-                n_parts += sum(1 for p in d.iterdir() if p.suffix == ".pkl")
+                n_parts += sum(1 for p in d.iterdir() if p.suffix in (".pkl", ".npz"))
                 if not dry_run:
                     shutil.rmtree(d, ignore_errors=True)
         else:
             for s in chosen:
-                n_parts += sum(_unlink(p, dry_run) and p.suffix == ".pkl" for p in _part_files(project, im, s.name))
+                n_parts += sum(_unlink(p, dry_run) and p.suffix in (".pkl", ".npz") for p in _part_files(project, im, s.name))
         n_manual_scope += _manual_in_scope(project, im, names, whole)[1]
         if include_manual:
             n_manual += _drop_manual(project, im, names, whole, dry_run)
