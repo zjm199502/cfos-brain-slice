@@ -303,6 +303,10 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         if i != 5 and getattr(self, "_lm_on", False):
             self._reg_set_landmark_mode(False)
         self._refresh_step_marks()
+        task = getattr(self, "task", None)
+        if hasattr(self, "overall_tracker") and getattr(self, "project", None) is not None \
+                and not (task is not None and task.isRunning()):
+            self.overall_tracker.refresh(self.project)
         if i == 0:
             self._refresh_project_progress()
         if i == 1 and self.image is not None:
@@ -353,7 +357,11 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
             self.info("上一个任务还在运行，请等待完成或点击“取消”。")
             return
         self.canvas_tools.reset()
-        self.monitor.begin_task(f"{STEPS[self.stack.currentIndex()]} · {label}")
+        task_label = f"{STEPS[self.stack.currentIndex()]} · {label}"
+        self.monitor.begin_task(task_label)
+        from time import monotonic
+        task_project, task_started = self.project, monotonic()
+        self.overall_tracker.task_started(task_project)
         self.task = Task(fn, *args)
         self.tile_overlay.set_picking(False)
         self.reg_atlas.setEnabled(False)
@@ -402,6 +410,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
                 return
             self.device_box.set_busy(False)
             self.progress.hide(); self.cancel_btn.hide()
+            self.overall_tracker.task_finished(task_project, task_label, monotonic() - task_started)
             self.monitor.finish_task()
             if self._after_task is not None:
                 return
@@ -413,6 +422,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
                 return
             self.device_box.set_busy(False)
             self.progress.hide(); self.cancel_btn.hide()
+            self.overall_tracker.task_finished(task_project, task_label, monotonic() - task_started)
             self.monitor.finish_task(msg)
             if self._after_task is not None:
                 return
@@ -458,6 +468,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         self.centralWidget().setEnabled(True)
         self.device_box.set_busy(False)
         self.progress.hide(); self.cancel_btn.hide()
+        self.overall_tracker.clear()
         self._preview_grid = None
         if self.slide is not None:
             self.slide.close()
@@ -477,6 +488,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         self._save_layout()
         self.device_box.stop_preload()
         self._release_project()
+        self.overall_tracker.shutdown()
         cellpose4.close()
         super().closeEvent(event)
 
@@ -912,6 +924,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
             self.images_table.setCurrentCell(selected if 0 <= selected < len(p.images) else self.image_combo.currentIndex(), 0)
         self.images_table.blockSignals(False)
         self._refresh_project_progress()
+        self.overall_tracker.refresh(p)
 
     def _image_exists(self, path):
         """原图在移动硬盘或网络盘上时逐张检查很慢：结果缓存 30 秒（重新插上硬盘后最多 30 秒恢复显示）。"""
@@ -1861,6 +1874,8 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         self.roi_slots[3] = QVBoxLayout()
         L.addLayout(self.roi_slots[3])
         self.device_box.warm_message.connect(self.monitor.note, Qt.QueuedConnection)
+        from .project_overall import OverallTracker
+        self.overall_tracker = OverallTracker(self.monitor, self)
         self.coloc_controls = self._coloc_controls()
         L.addWidget(self.coloc_controls)
         self.det_summary = QLabel(""); self.det_summary.setWordWrap(True)
