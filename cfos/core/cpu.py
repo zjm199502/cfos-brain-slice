@@ -60,7 +60,7 @@ def limit(main_process: bool = True):
             if len(cores) > b:
                 p.cpu_affinity(cores[:b])
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
 
 
 def describe() -> str:

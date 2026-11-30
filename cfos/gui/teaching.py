@@ -42,7 +42,7 @@ LESSONS = {
          ("contrast_bright.png", "太亮：细胞连成一片，看不出边界", False),
          ("contrast_dim.png", "太暗：弱阳性细胞看不见", False)]),
     3: ("<b>目标</b>：每个细胞被一个轮廓圈住，不多圈、不漏圈。<br>"
-        "<b>做法</b>：选切片厚度和项目图块大小（默认边长 2048 原图像素），为各通道选择识别分辨率。"
+        "<b>做法</b>：选切片厚度和项目图块大小（默认边长 2048 像素，降采样的通道按模型输入像素计），为各通道选择识别分辨率。"
         "也可点“鼠标点选图块”，单击选中或取消；已有结果可直接按块导出。放大到一小块 → 点“预览所选区域的细胞识别”，查看虚线圆标出的细胞 → "
         "<b>在亮、暗、密集三种区域各预览一次</b> → 点“选择处理范围并识别…”，勾选本次要处理的图片或脑片。<br>"
         "<b>常见错误</b><br>"
@@ -59,9 +59,8 @@ LESSONS = {
         [("coloc_example.png", "黄圈 = 有 DAPI 核的阳性细胞（计入）；紫圈 = 没有核的信号（不计入）", True)]),
     5: ("<b>目标</b>：让图谱脑区边界与组织对齐，这样每个细胞才会被分到正确的脑区。<br>"
         "<b>做法</b>：自动配准 → 逐张检查：先看前后位置（Bregma）对不对，再看轮廓和内部结构"
-        "（胼胝体、前连合、海马、脑室）→ 用前后、倾斜、缩放微调。局部对不上的选“连续点规范点”，"
-        "沿同一段边缘依次单击，选择染色通道后点“沿点列寻边”。"
-        "也可用“拖动边界修正”移动指定白线（可多次，可撤销）。"
+        "（胼胝体、前连合、海马、脑室）→ 用前后、倾斜、缩放微调。少数自动对不上的地方（组织变形、CA1/CA3 交界）"
+        "点“添加标志点”，把白线上的结构拖到它在组织上的真实位置，边界立即更新，可单独删除或撤销。"
         "同一只动物的连续切片，最后用“排序和联合校正”统一切片角度。<br>"
         "<b>常见错误</b><br>"
         "• 只看外轮廓，不看内部结构：外轮廓对上了，脑区仍可能整体错位；<br>"
@@ -188,17 +187,41 @@ class TeachingMixin:
         if i == 1:
             return all(im.sections for im in p.images)
         if i == 3 or i == 4:
-            return all(p.has_cells(im) for im in p.images)
+            return self._step_cached("cells", lambda: all(p.has_cells(im) for im in p.images))
         if i == 5:
             return bool(secs) and all(has_registration(s.registration) for s in secs)
         if i == 6:
             rows = p.sample_rows()
             return bool(rows) and all(r["动物"] and r["组别"] for r in rows)
         if i == 7:
-            return any(p.folder.glob("*.xlsx"))
+            return self._step_cached("xlsx", lambda: any(p.folder.glob("*.xlsx")))
         if i == 8:
-            return any((p.folder / "截图").glob("*.png")) or any((p.folder / "截图").glob("*.tif"))
+            return self._step_cached("figures", lambda: any((p.folder / "截图").glob("*.png"))
+                                     or any((p.folder / "截图").glob("*.tif")))
         return False
+
+    def _step_token(self):
+        """要扫描磁盘的打勾项只在这些东西变了时才重新检查：图片列表、结果文件夹、项目文件夹、截图文件夹
+        （在文件夹里新建、删除、替换文件都会改变文件夹的修改时间）。"""
+        p = self.project
+
+        def mtime(path):
+            try:
+                return path.stat().st_mtime_ns
+            except OSError:
+                return None
+        return (id(p), tuple((im.key, tuple(sorted(im.changed_outlines.items()))) for im in p.images),
+                mtime(p.folder), mtime(p.folder / "results"), mtime(p.folder / "截图"))
+
+    def _step_cached(self, name, compute):
+        token = self._step_token()
+        cache = self.__dict__.setdefault("_step_cache", {})
+        hit = cache.get(name)
+        if hit is not None and hit[0] == token:
+            return hit[1]
+        value = bool(compute())
+        cache[name] = (token, value)
+        return value
 
     def _refresh_step_marks(self):
         from .main_window import STEPS

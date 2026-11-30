@@ -21,10 +21,12 @@ from .. import APP_NAME
 _RESULT_TILE_COLUMN = "结果使用的核心图块（不含重叠）"
 
 
-def _tile_size_text(edge, percent, source_pixels):
+def _tile_size_text(edge, percent, source_pixels, model_pixels=False):
     if percent is None:
         unit = "原图像素" if source_pixels else "识别层像素"
         return f"{edge} × {edge} {unit}"
+    if model_pixels and percent != 100:
+        return f"模型输入 {edge} × {edge} 识别层像素（含重叠，约 {round(edge * 100 / percent)} 原图像素）"
     result = f"{edge} × {edge} 原图像素"
     if percent != 100:
         effective = max(1, round(edge / (100 / percent)))
@@ -54,7 +56,8 @@ def _recorded_tile_size(section_settings, channel_names):
         percent = channel.get("resolution_percent", settings.get("resolution_percent"))
         if percent is not None and not (isinstance(percent, (int, float)) and 0 < percent <= 100):
             return "历史结果未记录"
-        size = _tile_size_text(settings["tile"], percent, settings.get("tile_in_source_pixels", False))
+        size = _tile_size_text(settings["tile"], percent, settings.get("tile_in_source_pixels", False),
+                               settings.get("tile_in_model_pixels", False))
         groups.setdefault(size, []).append(name)
     return "；".join(f"{'、'.join(names)} {size}" for size, names in groups.items()) or "历史结果未记录"
 
@@ -114,7 +117,7 @@ def build_tables(project: Project, intensity: bool | None = None, *, for_excel=F
         if not enabled:
             continue
         df = df[df["section"].isin(enabled)]
-        if len(df) and "combo" not in df.columns:
+        if len(df) and ("combo" not in df.columns or df["combo"].isna().any()):
             with closing(im.open_slide()) as slide:
                 df = colocalize(df, slide.pixel_size_um, project.coloc, nucleus_channel(names))
         cells = merged_cells(df, len(names))
@@ -323,8 +326,8 @@ def _registration_rows(project: Project) -> list:
             if r.nonlinear:
                 method += " + 非线性贴合" + (f"（{r.nl_method}）" if r.nl_method else "")
             methods[method] += 1
-            if r.control_points:
-                fixes += len(r.control_points); fixed_secs += 1
+            if r.control_points or r.landmarks:
+                fixes += len(r.control_points) + len(r.landmarks); fixed_secs += 1
             if r.ap_auto:
                 ap_n += 1; ap_um.append(abs(r.ap_auto) * 25)
             if r.plane_raw:
@@ -338,7 +341,7 @@ def _registration_rows(project: Project) -> list:
             ("前后位置自动校正（图谱模板与 DAPI 互信息最大）",
              f"{ap_n} 张脑片校正过，挪动 {min(ap_um):.0f}–{max(ap_um):.0f} µm" if ap_n else "无"),
             ("同一动物统一切面角度", f"{unified} 张脑片" if unified else "无"),
-            ("手动修正", f"{fixed_secs} 张脑片，共 {fixes} 个修正点" if fixes else "无")]
+            ("手动修正", f"{fixed_secs} 张脑片，共 {fixes} 个标志点 / 修正点" if fixes else "无")]
 
 
 @project_atlas
@@ -388,7 +391,8 @@ def params_table(project: Project, section_summary=None) -> pd.DataFrame:
         rows += [(f"{nm} 是否识别", "是" if p.detect else "否"),
                  (f"{nm} 识别分辨率（原图宽高）", f"{percent}%" if percent else f"旧项目 {project.detection.pixel_um} µm/像素"),
                  (f"{nm} 当前核心图块（不含重叠）",
-                  _tile_size_text(project.detection.tile, percent, project.detection.tile_in_source_pixels)),
+                  _tile_size_text(project.detection.tile, percent, project.detection.tile_in_source_pixels,
+                                  project.detection.tile_in_model_pixels)),
                  (f"{nm} 识别模型", p.model),
                  (f"{nm} Cellpose 掩膜阈值", p.cellprob_threshold),
                  (f"{nm} 最小面积 (µm²)", p.min_area_um2),
@@ -398,7 +402,7 @@ def params_table(project: Project, section_summary=None) -> pd.DataFrame:
                  (f"{nm} 局部对比度下限（倍周围）", p.min_contrast if p.min_contrast else "不使用"),
                  (f"{nm} 识别前减背景半径 (µm)", p.bg_radius_um if p.bg_radius_um else "不减背景"),
                  (f"{nm} 识别前去卷积", f"是（模糊 {p.deconv_blur_um} µm，{p.deconv_iter} 次）" if p.deconv else "否")]
-    if section_summary is not None:
+    if section_summary is not None and {"图片", "脑片", _RESULT_TILE_COLUMN} <= set(section_summary.columns):
         recorded = section_summary[["图片", "脑片", _RESULT_TILE_COLUMN]]
         for image, section, size in recorded.itertuples(index=False, name=None):
             if size:
@@ -417,7 +421,7 @@ def params_table(project: Project, section_summary=None) -> pd.DataFrame:
                          f"人工 {a['人工计数']} 个，软件 {a['软件识别']} 个，配对 {a['配对成功']} 个；"
                          f"查准率 {a['查准率']:.1%}，查全率 {a['查全率']:.1%}，F1 {a['F1']:.3f}（配对距离 ≤ {MATCH_UM:g} µm）"))
     except Exception:  # noqa: BLE001
-        pass
+        from .log import swallowed; swallowed()
     rows += [("图片", im.path) for im in project.images]
     for im in project.images:
         if im.scene_id is not None:

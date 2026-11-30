@@ -35,6 +35,9 @@ class Registration:
     shift_x: float = 0.0                   # 平面内平移（图像宽度的比例）
     shift_y: float = 0.0
     control_points: list = field(default_factory=list)  # [[src_s, src_t, dst_s, dst_t], ...] 归一化坐标
+    landmarks: list = field(default_factory=list)  # [[s, t, X, Y, Z], ...]：脑片归一化坐标处应显示的图谱体素坐标（深部贴合的约束）
+    base_warp_file: str = ""               # 不含标志点的自动非线性结果；删光标志点时直接回到它
+    landmark_fit: str = ""                 # "" 无标志点；"preview" 当前形变 = 自动结果 + 标志点插值；"fitted" 已按标志点精细贴合
     nonlinear: bool = False                # 是否使用 elastix 非线性贴合
     nl_method: str = ""                    # 非线性贴合实际用的方法（"轮廓 + DAPI 纹理" / "只用轮廓"；v0.7 前为空）
     warnings: list = field(default_factory=list)  # 自动配准后需要人工重点检查的原因（v0.8.5）；手动调整后清空
@@ -238,7 +241,7 @@ def save_warp(results_dir, warp, atlas=CCF):
     return name
 
 
-def refit_outline(reg, image, mask, results_dir, pixel_um):
+def _outline_warp(reg, image, mask, pixel_um):
     from . import stam_refinement
     h, w = image.shape
     plane = adjusted_plane(reg)
@@ -247,12 +250,185 @@ def refit_outline(reg, image, mask, results_dir, pixel_um):
         tissue = stam_refinement.tissue_mask(ref, pixel_um)
     else:
         tissue = sample_plane(plane, w, h)["annotation"] > 0
-    warp, reg.metrics = stam_refinement.refine(orient(image, reg.orientation), orient(mask, reg.orientation),
-                                               ref, tissue, pixel_um)
-    reg.nonlinear = warp is not None
-    reg.warp_file = save_warp(results_dir, warp, reg.fit_atlas) if reg.nonlinear else ""
-    reg.nl_method = "轮廓 + DAPI 纹理" if reg.nonlinear else ""
+    return stam_refinement.refine(orient(image, reg.orientation), orient(mask, reg.orientation),
+                                  ref, tissue, pixel_um)
+
+
+DEEP_ATLASES = (CCF,)   # 深部纹理贴合目前只在 CCFv3 上验证过
+
+
+def refit_outline(reg, image, mask, results_dir, pixel_um, search_plane=False, ap_bounds=None):
+    """外轮廓贴合，随后（CCFv3）用 DAPI 纹理贴合深部结构；有标志点时再以标志点为硬约束精细贴合。
+    search_plane=True 时先微调切面（前后位置、背腹/左右倾斜）；只在自动配准时使用，不覆盖手动调整过的切面。
+    ap_bounds=(lo, hi)：前后微调允许的范围（体素，相对当前 ap_auto），由同一动物的切片顺序给出（series.position_series）。
+    不含标志点的结果另存为 base_warp_file，删除标志点时不用重新贴合。返回标志点贴合的报告（没有标志点时为 None）。"""
+    h, w = image.shape
+    landmarks = list(reg.landmarks) if reg.fit_atlas in DEEP_ATLASES and not reg.control_points else []
+    warp, reg.metrics = _outline_warp(reg, image, mask, pixel_um)
+    landmark_report = fitted = None
+    if reg.fit_atlas in DEEP_ATLASES:
+        from . import deep_refine
+        oi, om = orient(image, reg.orientation), orient(mask, reg.orientation)
+        if search_plane and not reg.control_points and not landmarks:
+            changed, plane_report = deep_refine.search_plane(reg, oi, om, warp, pixel_um, ap_bounds=ap_bounds)
+            if changed:
+                for key, value in changed.items():
+                    setattr(reg, key, value)
+                warp, reg.metrics = _outline_warp(reg, image, mask, pixel_um)
+            reg.metrics = {**reg.metrics, "plane_search": plane_report}
+        probe = Registration(**{**reg.__dict__, "control_points": []})
+        deep, deep_report = deep_refine.refine(probe, oi, om, warp, pixel_um)
+        reg.metrics = {**reg.metrics, "deep": deep_report}
+        if deep is not None:
+            warp = deep
+        if landmarks:
+            sec, atl = landmark_pixels(reg, w, h)
+            pairs = [((x - .5, y - .5), (ax - .5, ay - .5)) for (x, y), (ax, ay) in zip(sec, atl)]
+            fitted, landmark_report = deep_refine.refine(probe, oi, om, warp, pixel_um, landmarks=pairs)
+            reg.metrics = {**reg.metrics, "landmarks": landmark_report}
+    reg.base_warp_file = save_warp(results_dir, warp, reg.fit_atlas) if warp is not None else ""
+    if landmarks and fitted is not None:
+        reg.warp_file, reg.landmark_fit, reg.nonlinear = save_warp(results_dir, fitted, reg.fit_atlas), "fitted", True
+    elif landmarks:
+        # 精细贴合没通过：保留标志点，形变用“自动结果 + 标志点插值”，和添加标志点时看到的一致。
+        field = landmark_field(reg, warp, w, h, pixel_um)
+        reg.warp_file, reg.landmark_fit, reg.nonlinear = save_warp(results_dir, field, reg.fit_atlas), "preview", True
+    else:
+        reg.warp_file, reg.landmark_fit, reg.nonlinear = reg.base_warp_file, "", warp is not None
+    deep_ok = reg.metrics.get("deep", {}).get("accepted", False)
+    reg.nl_method = ("轮廓 + DAPI 纹理（含深部结构）" if deep_ok else "轮廓 + DAPI 纹理") if reg.nonlinear else ""
+    if reg.landmark_fit:
+        reg.nl_method += " + 标志点" if reg.landmark_fit == "fitted" else " + 标志点插值"
     reg.warnings = [] if reg.nonlinear else [reg.metrics["reason"]]
+    return landmark_report
+
+
+# ------------------------------------------------------------------ 标志点
+LANDMARK_RADIUS_UM = 800.0   # 标志点插值的影响半径：离所有标志点超过这个距离的组织完全不动
+
+
+class LandmarkError(ValueError):
+    pass
+
+
+def landmark_pixels(reg, W, H, landmarks=None):
+    """标志点 → (脑片角点坐标 (n, 2), 当前仿射切面上对应图谱位置的角点坐标 (n, 2))，都在已校正方向的缩略图里。"""
+    L = np.asarray(reg.landmarks if landmarks is None else landmarks, float).reshape(-1, 5)
+    if not len(L):
+        return np.empty((0, 2)), np.empty((0, 2))
+    ax, ay = plane_pixels(reg, W, H, L[:, 2:5])
+    return np.column_stack((L[:, 0] * W, L[:, 1] * H)), np.column_stack((ax, ay))
+
+
+def _sample_field(field, x, y):
+    if field is None:
+        return np.zeros(len(x)), np.zeros(len(x))
+    coords = [np.asarray(y) - .5, np.asarray(x) - .5]
+    return (ndi.map_coordinates(field[0], coords, order=1, mode="nearest"),
+            ndi.map_coordinates(field[1], coords, order=1, mode="nearest"))
+
+
+def _wendland(r):
+    r = np.minimum(r, 1.0)
+    return (1 - r) ** 4 * (4 * r + 1)
+
+
+def landmark_field(reg, base, W, H, pixel_um, landmarks=None, radius_um=LANDMARK_RADIUS_UM):
+    """base（(2, H, W) 或 None）加上只在标志点附近起作用的平滑位移，使每个标志点处正好显示它的图谱位置。
+    紧支撑 Wendland 径向基函数逐点精确插值；离所有标志点超过 radius_um 的地方保持 base 不变。"""
+    sec, atl = landmark_pixels(reg, W, H, landmarks)
+    out = np.zeros((2, H, W), np.float32) if base is None else np.array(base, np.float32, copy=True)
+    if not len(sec):
+        return out
+    bx, by = _sample_field(base, sec[:, 0], sec[:, 1])
+    need = atl - sec - np.column_stack((bx, by))
+    rho = max(radius_um / pixel_um, 4.0)
+    A = _wendland(np.linalg.norm(sec[:, None] - sec[None], axis=2) / rho) + 1e-9 * np.eye(len(sec))
+    coef = np.linalg.solve(A, need)
+    lo = np.maximum(np.floor(sec.min(0) - rho).astype(int), 0)
+    hi = np.minimum(np.ceil(sec.max(0) + rho).astype(int), [W, H])
+    if np.any(hi <= lo):
+        return out
+    gx, gy = np.meshgrid(np.arange(lo[0], hi[0]) + .5, np.arange(lo[1], hi[1]) + .5)
+    win = (slice(lo[1], hi[1]), slice(lo[0], hi[0]))
+    for (cx, cy), (kx, ky) in zip(sec, coef):
+        wgt = _wendland(np.hypot(gx - cx, gy - cy) / rho)
+        out[0][win] += kx * wgt
+        out[1][win] += ky * wgt
+    return out
+
+
+def landmark_offsets_um(reg, field, W, H, pixel_um, landmarks=None):
+    """每个标志点在 field 下离目标还差多少（µm）。field 用 base_warp 时即“自动结果把它放偏了多少”。"""
+    sec, atl = landmark_pixels(reg, W, H, landmarks)
+    fx, fy = _sample_field(field, sec[:, 0], sec[:, 1])
+    return (np.hypot(sec[:, 0] + fx - atl[:, 0], sec[:, 1] + fy - atl[:, 1]) * pixel_um).tolist()
+
+
+def base_warp(reg, results_dir, W, H):
+    """不含标志点的自动非线性结果；旧项目没有单独保存时，用当前形变代替。"""
+    name = reg.base_warp_file or (reg.warp_file if reg.nonlinear else "")
+    if not name:
+        return None
+    try:
+        warp = np.load(warp_path(results_dir, "", "", Registration(fit_atlas=reg.fit_atlas, warp_file=name)),
+                       allow_pickle=False)
+    except (OSError, ValueError):
+        return None
+    return warp if warp.shape == (2, H, W) else None
+
+
+def landmark_regions(reg, landmarks=None):
+    """每个标志点在图谱里属于哪个脑区，如 "DG（左）"，用于标志点列表。"""
+    L = np.asarray(reg.landmarks if landmarks is None else landmarks, float).reshape(-1, 5)
+    if not len(L) or reg.fit_atlas != CCF:
+        return [""] * len(L)
+    from .atlas import SHAPE_ASR
+    atlas = load_atlas(reg.fit_atlas)
+    xyz = L[:, 2:5].T
+    coords = [size - 1 - xyz[k] for size, k in zip(SHAPE_ASR, (1, 2, 0))]
+    labels = ndi.map_coordinates(atlas.annotation, coords, order=0, mode="constant").astype(int)
+    hemis = ndi.map_coordinates(atlas.hemispheres, coords, order=0, mode="constant").astype(int)
+    if reg.mirror:
+        hemis = np.where(hemis == 1, 2, np.where(hemis == 2, 1, hemis))
+    out = []
+    for label, hemi in zip(labels, hemis):
+        name = atlas.structures.iloc[label - 1]["acronym"] if label > 0 else "组织外"
+        side = HEMI_NAMES.get(int(hemi), "")
+        out.append(f"{name}（{side}）" if side else str(name))
+    return out
+
+
+def landmark_atlas_xyz(reg, W, H, warp, x, y):
+    """脑片角点坐标 (x, y) 处当前显示的图谱体素坐标。"""
+    return [float(v) for v in atlas_points(reg, W, H, warp, np.array([x], float), np.array([y], float))[:, 0]]
+
+
+def set_landmarks(reg, landmarks, results_dir, W, H, pixel_um):
+    """改动标志点（添加、移动、删除，或切面变化后）并立即更新形变 = 自动结果 + 标志点插值。
+    会折叠时抛出 LandmarkError，reg 保持不变。删光标志点时直接回到自动结果。"""
+    landmarks = [list(map(float, L)) for L in landmarks]
+    if landmarks and reg.control_points:
+        raise LandmarkError("这张脑片还有旧版手动修正，请先点“移除旧版修正”。")
+    if landmarks and reg.fit_atlas not in DEEP_ATLASES:
+        raise LandmarkError("标志点目前只支持 Allen CCFv3 图谱。")
+    base = base_warp(reg, results_dir, W, H)
+    method = (reg.nl_method or "").split(" + 标志点")[0]
+    if not landmarks:
+        reg.landmarks, reg.landmark_fit = [], ""
+        reg.warp_file = reg.base_warp_file or (reg.warp_file if reg.nonlinear else "")
+        reg.nonlinear = base is not None
+        reg.nl_method = method if reg.nonlinear else ""
+        return None
+    field = landmark_field(reg, base, W, H, pixel_um, landmarks)
+    if min_jacobian(field) < .05:
+        raise LandmarkError("这个标志点和附近的标志点方向矛盾，会让组织折叠，没有加上。")
+    if not reg.base_warp_file and not reg.landmark_fit and reg.nonlinear and reg.warp_file:
+        reg.base_warp_file = reg.warp_file
+    reg.landmarks, reg.landmark_fit = landmarks, "preview"
+    reg.warp_file, reg.nonlinear = save_warp(results_dir, field, reg.fit_atlas), True
+    reg.nl_method = (method or "轮廓 + DAPI 纹理") + " + 标志点插值"
+    return field
 
 
 NL_GRIDS = (40.0, 60.0)   # B 样条控制点间距（缩略图像素），依次尝试：先 40，出现折叠再放宽到 60。
@@ -275,7 +451,7 @@ def _itk():
                 from .cpu import budget
                 itk.MultiThreaderBase.SetGlobalDefaultNumberOfThreads(budget())
             except Exception:  # noqa: BLE001
-                pass
+                from .log import swallowed; swallowed()
             _ITK["itk"] = itk
     return _ITK["itk"]
 
@@ -286,7 +462,7 @@ def preload_elastix():
         try:
             _itk()
         except Exception:  # noqa: BLE001
-            pass
+            from .log import swallowed; swallowed()
     if "itk" not in _ITK:
         threading.Thread(target=run, name="preload-elastix", daemon=True).start()
 
@@ -320,9 +496,22 @@ def _elastix(fixed, moving, fixed2=None, moving2=None, grid=NL_GRID, w2=NL_TEXTU
         po.AddParameterMap(bs)
     m.SetParameterObject(po); m.SetLogToConsole(False)
     m.UpdateLargestPossibleRegion()
-    field_ = itk.transformix_deformation_field(itk.image_view_from_array(np.ascontiguousarray(moving)),
-                                               m.GetTransformParameterObject())
-    f = itk.array_from_image(field_)  # (H, W, 2)，单位：像素，(x, y)
+    return _deformation_field(itk, moving, m.GetTransformParameterObject())
+
+
+def _deformation_field(itk, moving, parameters):
+    """transformix 会把 deformationField.nii 写进输出目录；不指定时写进当前目录。
+    从 Finder 启动的 App 当前目录是只读的“/”，此前每次非线性贴合都会因此失败，所以显式给一个临时目录。"""
+    image = itk.image_view_from_array(np.ascontiguousarray(moving, dtype=np.float32))
+    with tempfile.TemporaryDirectory(prefix="fos-transformix-") as tmp:
+        t = itk.TransformixFilter[type(image)].New()
+        t.SetMovingImage(image)
+        t.SetTransformParameterObject(parameters)
+        t.SetComputeDeformationField(True)
+        t.SetLogToConsole(False)
+        t.SetOutputDirectory(tmp)
+        t.UpdateLargestPossibleRegion()
+        f = np.array(itk.array_from_image(t.GetOutputDeformationField()), copy=True)  # (H, W, 2)，像素，(x, y)
     return f[..., 0].astype(np.float32), f[..., 1].astype(np.float32)
 
 
@@ -398,15 +587,15 @@ def similarity(ref: np.ndarray, img: np.ndarray, mask: np.ndarray) -> float:
     return float((p[nz] * np.log(p[nz] / q[nz])).sum())
 
 
-def registered_samples(reg, W, H, warp, x, y, which=("annotation", "hemispheres")):
-    """Sample the original atlas at arbitrary oriented section corner coordinates."""
-    from .atlas import SHAPE_ASR
+def atlas_points(reg, W, H, warp, x, y, edits=True):
+    """Atlas voxel coordinates (3, ...) shown at oriented section corner coordinates x, y."""
     from .edge_drag import is_fine, transport
     x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
-    for point in reversed(reg.control_points):
+    points = reg.control_points if edits else []
+    for point in reversed(points):
         if is_fine(point):
             x, y = transport(x, y, point, W, H, inverse=True)
-    legacy = [p for p in reg.control_points if not is_fine(p)]
+    legacy = [p for p in points if not is_fine(p)]
     manual = tps_warp_cached(legacy, W, H)
     for field in (manual, warp if reg.nonlinear else None):
         if field is not None:
@@ -415,7 +604,21 @@ def registered_samples(reg, W, H, warp, x, y, which=("annotation", "hemispheres"
             y = y + ndi.map_coordinates(field[1], coords, order=1, mode="nearest")
     plane = adjusted_plane(reg)
     s, t = x / W, y / H
-    xyz = np.stack([plane.o[k] + s * plane.u[k] + t * plane.v[k] for k in range(3)])
+    return np.stack([plane.o[k] + s * plane.u[k] + t * plane.v[k] for k in range(3)])
+
+
+def plane_pixels(reg, W, H, xyz):
+    """Inverse of the affine plane: atlas voxel coordinates -> plane corner coordinates (x, y)."""
+    plane = adjusted_plane(reg)
+    A = np.stack([plane.u, plane.v], 1)
+    st, *_ = np.linalg.lstsq(A, (np.reshape(xyz, (-1, 3)) - plane.o).T, rcond=None)
+    return st[0] * W, st[1] * H
+
+
+def registered_samples(reg, W, H, warp, x, y, which=("annotation", "hemispheres")):
+    """Sample the original atlas at arbitrary oriented section corner coordinates."""
+    from .atlas import SHAPE_ASR
+    xyz = atlas_points(reg, W, H, warp, x, y)
     atlas = load_atlas(reg.fit_atlas)
     if reg.fit_atlas == STAM:
         coords = np.stack((-xyz[1], -xyz[2], xyz[0])) * .025

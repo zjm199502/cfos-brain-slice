@@ -212,7 +212,7 @@ class UpdateMixin:
             if self.project is not None:
                 self.project.save()
         except Exception:  # noqa: BLE001
-            pass
+            from ..core.log import swallowed; swallowed()
         updater.restart_app()
         from qtpy.QtWidgets import QApplication
         QApplication.instance().quit()

@@ -23,6 +23,17 @@ def _thumb_geometry(slide: Slide, section: Section):
     return ds, a.shape[1:], lv
 
 
+def thumb_shape(slide: Slide, section: Section):
+    """与 _thumb_geometry 相同的 (ds, (H, W))，但不读图：按 Slide.read 的取整方式直接算尺寸。"""
+    lv = slide.level_for_pixel_size(R.THUMB_UM)
+    ds = slide.downsample(lv)
+    LH, LW = slide.level_shapes[lv]
+    x, y, w, h = section.bbox0
+    x0, y0 = max(0, int(x / ds)), max(0, int(y / ds))
+    x1, y1 = min(LW, int(np.ceil((x + w) / ds))), min(LH, int(np.ceil((y + h) / ds)))
+    return ds, (max(0, y1 - y0), max(0, x1 - x0))
+
+
 def _excluded_mask(section: Section, shape, ds: float, exclusions, orientation: str) -> np.ndarray:
     """排除区域 + 组织轮廓以外，栅格化到“方向已校正”的缩略图坐标。True = 不计面积。"""
     from skimage.draw import polygon as skpoly
@@ -139,7 +150,7 @@ def cached_intensity_sums(slide: Slide, section: Section, lab, hemi, ds, reg, re
         if d.get("signature") == sig:
             return d["sums"]
     except Exception:  # noqa: BLE001  没有缓存或缓存损坏时重新计算
-        pass
+        from .log import swallowed; swallowed('没有缓存或缓存损坏时重新计算')
     out = region_intensity_sums(slide, section, R.orient(lab, reg.orientation), R.orient(hemi, reg.orientation), ds,
                                 unmix_model=unmix_model)
     try:

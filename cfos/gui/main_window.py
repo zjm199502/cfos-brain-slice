@@ -27,7 +27,7 @@ from ..core.export import export_excel, companion_dir
 from ..core.project import Project, ImageEntry, STANDARD_CHANNELS, DYE_LABELS, UNUSED_LABEL, EXPORT_HEMISPHERES
 from ..core.sections import Section, find_sections, contour_in_bbox
 from .processing_scope import ProcessingScopeMixin, ScopeDialog
-from .layout import fit_window, LayerSidebar, PanelScroll, ProjectLabel
+from .layout import fit_window, load_sizes, save_sizes, LayerSidebar, PanelScroll, ProjectLabel
 from .worker import Task
 from .registration_panel import RegistrationMixin
 from .groups_panel import GroupsMixin
@@ -39,6 +39,7 @@ from .tile_selection import TileSelectionMixin
 from .cell_rings import CellRings, add_cell_layer
 from .roi_counter import RoiCounter, RoiShapes
 from .update_panel import UpdateMixin
+from .clear_panel import ClearResultsMixin
 
 from .. import APP_NAME  # noqa: E402
 COLORMAP = {"DAPI": "blue", "Green": "green", "Red": "red", "Far red": "magenta"}
@@ -68,7 +69,7 @@ def big_button(text: str) -> QPushButton:
     return b
 
 
-class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, TileSelectionMixin, RelocateMixin, QualityMixin, GroupsMixin, RegistrationMixin, QMainWindow):
+class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, TileSelectionMixin, RelocateMixin, QualityMixin, GroupsMixin, RegistrationMixin, QMainWindow):
     def __init__(self):
         super().__init__()
         from ..core.updater import version_text
@@ -79,7 +80,12 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         self.slide = None
         self.task: Task | None = None
         self._after_task = None
-        self._cells_cache: dict[str, pd.DataFrame] = {}
+        from ..core.coloc_table import LRUDict
+        # 只保留最近查看的几张图的细胞结果；以前所有图片都常驻内存，大项目会占满内存而变慢
+        self._cells_cache: dict[str, pd.DataFrame] = LRUDict(4)
+        self._coloc_summaries: dict = {}     # 共标汇总表缓存：签名 → 每张图片的汇总
+        self._coloc_jobs: list = []
+        self._coloc_generation = 0
 
         # 看图窗口
         self.viewer = ViewerModel(title=APP_NAME)
@@ -99,7 +105,9 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         self.steps.setFont(f)
         fm = self.steps.fontMetrics()
         nav_width = max(fm.horizontalAdvance(s+"  ✓") for s in STEPS)+32
-        self.steps.setFixedWidth(nav_width)
+        # 步骤栏宽度可拖动调整（最窄能看到序号）
+        self._nav_width = nav_width
+        self.steps.setMinimumWidth(min(nav_width, fm.horizontalAdvance("⑨ 项目")+32))
         for s in STEPS:
             it = QListWidgetItem(s)
             it.setSizeHint(QSize(0, max(36, fm.height()+12)))
@@ -112,7 +120,9 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         for panel in (self._panel_project, self._panel_sections, self._panel_display,
                       self._panel_detection, self._panel_coloc, self._panel_registration,
                       self._panel_groups, self._panel_export, self._panel_figure):
-            self.stack.addWidget(PanelScroll(panel()))
+            widget = panel()
+            self._add_clear_box(widget, self.stack.count())
+            self.stack.addWidget(PanelScroll(widget))
         self.roi_slots[3].addWidget(self.roi_counter)
         self.steps.currentRowChanged.connect(self._on_step)
         self.stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
@@ -134,15 +144,19 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         # 图层列表和图层工具（选择、画矩形、删除等）
         self.qt_viewer.controls.hide()
         self.tools_scroll = LayerSidebar(self.qt_viewer.layers)
-        view_row = QHBoxLayout()
-        view_row.setContentsMargins(0, 0, 0, 0)
-        view_row.addWidget(self.tools_scroll)
-        view_column = QVBoxLayout()
+        # 图层框和看图区之间也是可拖动的分隔条
+        view_box = QWidget()
+        view_column = QVBoxLayout(view_box)
+        view_column.setContentsMargins(0, 0, 0, 0)
         view_column.addLayout(self._rotation_controls())
         view_column.addWidget(self.qt_viewer, 1)
-        view_row.addLayout(view_column, 1)
-        self.view_pane = QWidget()
-        self.view_pane.setLayout(view_row)
+        self.view_pane = QSplitter()
+        self.view_pane.setChildrenCollapsible(False)
+        self.view_pane.addWidget(self.tools_scroll)
+        self.view_pane.addWidget(view_box)
+        self.view_pane.setStretchFactor(0, 0)
+        self.view_pane.setStretchFactor(1, 1)
+        self.view_pane.splitterMoved.connect(lambda *_: self.tools_scroll.remember_width())
         self.split = QSplitter()
         self.split.setChildrenCollapsible(False)
         self.split.addWidget(self.steps)
@@ -152,7 +166,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         self.right_pane.addWidget(PanelScroll(self.monitor))
         self.right_pane.setCollapsible(0, False)
         self.right_pane.setStretchFactor(0, 4)
-        self.right_pane.setSizes([640, 225])
+        self.right_pane.setSizes(load_sizes("right_pane", 2) or [640, 225])
         self.split.addWidget(self.right_pane)
         self.split.setStretchFactor(1, 1)
 
@@ -196,7 +210,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             from napari.qt import get_stylesheet
             self.setStyleSheet(get_stylesheet("dark"))
         except Exception:  # noqa: BLE001
-            pass
+            from ..core.log import swallowed; swallowed()
         self._add_lessons()
         from .canvas_transform import CanvasTransform
         self.canvas_tools = CanvasTransform(self)
@@ -214,6 +228,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         mode = "single" if width < 900 else "compact" if width < 1280 else "wide"
         if mode == self._layout_mode:
             return
+        self._save_split(self._layout_mode)
         self._layout_mode = mode
         self.navigation.setVisible(mode != "wide")
         self.steps.setVisible(mode == "wide")
@@ -221,11 +236,47 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         self._toggle_pane(self.pane_button.isChecked())
         if mode != "single":
             panel = min(590, max(545, int(width*.36)))
-            self.split.setSizes([self.steps.width() if mode == "wide" else 0,
-                                 max(1, width-panel-(self.steps.width() if mode == "wide" else 0)), panel])
+            nav = self._nav_width if mode == "wide" else 0
+            saved = load_sizes(f"split_{mode}", 3)
+            if saved:
+                # 上次手动拖动过的宽度：按比例放进当前窗口
+                if mode != "wide":
+                    saved[0] = 0
+                scale = max(1, width-8) / max(1, sum(saved))
+                saved = [int(v*scale) for v in saved]
+                self.split.setSizes(saved)
+            else:
+                self.split.setSizes([nav, max(1, width-panel-nav), panel])
+
+    def _save_split(self, mode):
+        """记住当前布局模式下各栏的宽度（手动拖动分隔条后的结果），下次启动照旧。"""
+        if mode in ("wide", "compact") and self.split.isVisible():
+            save_sizes(f"split_{mode}", self.split.sizes())
+
+    def _save_layout(self):
+        self._save_split(self._layout_mode)
+        if self.right_pane.isVisible():
+            save_sizes("right_pane", self.right_pane.sizes())
+        self.tools_scroll.save_layout()
 
     def _toggle_tools(self, checked):
         self.tools_scroll.setVisible(self._layout_mode == "wide" or checked)
+        self.tools_scroll.apply_width()
+        self._place_detection_params()
+
+    def _place_detection_params(self):
+        """第④步时把各通道识别参数放进“图层”框；图层框不可见（窄窗口）时留在右栏。"""
+        if not hasattr(self, "det_params"):
+            return
+        on_detection = self.stack.currentIndex() == 3
+        in_sidebar = on_detection and self.tools_scroll.isVisibleTo(self)
+        if in_sidebar:
+            self.tools_scroll.show_params(self.det_params)
+        else:
+            self.tools_scroll.show_params(None)
+            if self.det_params.parentWidget() is not self.stack.widget(3).widget():
+                self.det_params_slot.addWidget(self.det_params)
+            self.det_params.show()
 
     def _toggle_pane(self, show_image):
         single = self._layout_mode == "single"
@@ -249,8 +300,8 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         self._update_tile_grid()
         if self._layout_mode == "single":
             self.pane_button.setChecked(False)
-        if i != 5 and getattr(self, "_reg_drag_on", False):
-            self._reg_set_drag_mode(False)
+        if i != 5 and getattr(self, "_lm_on", False):
+            self._reg_set_landmark_mode(False)
         self._refresh_step_marks()
         if i == 0:
             self._refresh_project_progress()
@@ -261,6 +312,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             self._ensure_unmix_for_display()
         if i == 3:
             self._sync_detection_panel()
+        self._place_detection_params()
         if i == 4:
             self._refresh_coloc_table()
         if i == 5:
@@ -310,6 +362,8 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         self.task.finished.connect(lambda: self.coloc_controls.setEnabled(True))
         self.channel_controls.setEnabled(False)
         self.task.finished.connect(lambda: self.channel_controls.setEnabled(True))
+        self.det_params.setEnabled(False)
+        self.task.finished.connect(lambda: self.det_params.setEnabled(True))
         # A task may still be measuring the saved section geometry or display settings.
         for step in (1, 2):
             panel = self.stack.widget(step)
@@ -395,6 +449,10 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             action()
 
     def _release_project(self):
+        for job in list(getattr(self, "_coloc_jobs", [])):
+            job.cancel()
+            job.wait()
+        self._coloc_generation = getattr(self, "_coloc_generation", 0) + 1
         self.task = None
         self._after_task = None
         self.centralWidget().setEnabled(True)
@@ -408,12 +466,15 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         if getattr(self, "_save_timer", None) and self._save_timer.isActive() and self.project:
             self._save_timer.stop()
             self.project.save()
+        if self.project:
+            self.project.wait_saved()
 
     def closeEvent(self, event):
         if self.task is not None and self.task.isRunning():
             event.ignore()
             self._when_task_stops(self.close)
             return
+        self._save_layout()
         self.device_box.stop_preload()
         self._release_project()
         cellpose4.close()
@@ -616,7 +677,8 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         attach_project(p.folder); log.info("打开项目 %s", p.folder)
         self.project = p
         self._sync_export_panel()
-        self._cells_cache.clear()
+        self._cells_cache.clear(); self._coloc_summaries.clear()
+        self.__dict__.pop("_exists_cache", None)
         self._reg_cache.clear()
         self.project_label.set_project(f"项目：{p.folder.name}")
         self._refresh_images()
@@ -745,7 +807,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             return chk
 
         def done(chk):
-            self._cells_cache.clear(); self._refresh_images(); self._refresh_channels_form(); self._refresh_enabled()
+            self._cells_cache.clear(); self._coloc_summaries.clear(); self._refresh_images(); self._refresh_channels_form(); self._refresh_enabled()
             self._q_levels = None; self._refresh_section_table()
             imports = [c for c in chk if c.get("类型") == "导入"]
             results = [c for c in chk if c.get("类型") != "导入"]
@@ -815,7 +877,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             item = self._update_project_cell(table, i, 0, im.display_name, f"{im.display_name}\n{im.path}")
             self._update_project_cell(table, i, 1, str(len(im.sections)) if im.sections else "—")
             status, tip = im.status, ""
-            missing = not Path(im.path).exists()
+            missing = not self._image_exists(im.path)
             if missing:
                 status = "找不到原图"
                 tip = f"原路径：{im.path}\n点下方“重新定位找不到的图片…”找回。"
@@ -850,6 +912,16 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             self.images_table.setCurrentCell(selected if 0 <= selected < len(p.images) else self.image_combo.currentIndex(), 0)
         self.images_table.blockSignals(False)
         self._refresh_project_progress()
+
+    def _image_exists(self, path):
+        """原图在移动硬盘或网络盘上时逐张检查很慢：结果缓存 30 秒（重新插上硬盘后最多 30 秒恢复显示）。"""
+        import time
+        cache = self.__dict__.setdefault("_exists_cache", {})
+        now = time.monotonic()
+        hit = cache.get(path)
+        if hit is None or now - hit[1] > 30:
+            hit = cache[path] = (Path(path).exists(), now)
+        return hit[0]
 
     def _refresh_project_progress(self):
         if self.stack.currentIndex() != 0:
@@ -886,11 +958,11 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         self._preview_grid = None
         self.viewer.layers.clear()
         self.image_layers = []
-        self._drag = self._reg_lab = self._reg_bnd = self._atlas_curves = None
+        self._lm_pending = self._reg_lab = self._reg_bnd = self._atlas_curves = None
         self._reg_paths = []
         self._reg_timer.stop()
-        if self._reg_drag_on:
-            self._reg_set_drag_mode(False)
+        if self._lm_on:
+            self._reg_set_landmark_mode(False)
         self.det_summary.clear()
         self.tile_overlay.hide()
         self.z_info.clear()
@@ -981,7 +1053,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         try:
             self._sync_detection_panel()
         except Exception:  # noqa: BLE001  面板还没建好时忽略
-            pass
+            from ..core.log import swallowed; swallowed('面板还没建好时忽略')
 
     # ================================================================ 看图
     def _on_image_changed(self, idx):
@@ -1246,7 +1318,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         i = item.data(Qt.UserRole)
         if self.image and 0 <= i < len(self.image.rois) and item.text().strip():
             self.image.rois[i]["name"] = item.text().strip()
-            self.project.save(); self._draw_polygons()
+            self._save_later(); self._draw_polygons()
 
     def _edit_polygons(self, name):
         self.canvas_tools.reset()
@@ -1300,7 +1372,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         self.image.exclusions = [p for p in self.image.exclusions if not self._polygon_in_scope(p)] + ex
         rois = [r for r in self.image.rois if not self._polygon_in_scope(r["polygon"])] + new_rois
         self.image.rois = rois
-        self.project.save(); self._draw_polygons()
+        self._save_later(); self._draw_polygons()
         self.statusBar().showMessage(f"已保存：{len(self.image.exclusions)} 个排除区域，{len(rois)} 个自定义区域。"
                                      "导出 Excel 时生效，不需要重新识别。", 10000)
 
@@ -1350,6 +1422,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
     def _replace_section_outlines(self, image, sections):
         if image.replace_sections(sections):
             self._cells_cache.pop(image.key, None)
+            self._coloc_summaries.clear()
             if self.image is image:
                 self._preview_grid = None
                 self._draw_cells()
@@ -1429,7 +1502,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             if names is not None:
                 self._processing_scope[self.image.key] = tuple(new_name if n == s.name else n for n in names)
             s.name = new_name
-        self.project.save(); self._draw_sections(); self._refresh_scope()
+        self._save_later(); self._draw_sections(); self._refresh_scope()
 
     def _zoom_section(self, r, _c):
         s = self.image.sections[r]
@@ -1693,7 +1766,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             try:
                 self.image_layers[c].colormap = self.ch_cmap(c)
             except Exception:  # noqa: BLE001
-                pass
+                from ..core.log import swallowed; swallowed()
         for layer in list(self.viewer.layers):
             nm = self.project.channel_names[c] if c < len(self.project.channel_names) else None
             if layer in self.cell_rings.layers and layer.metadata.get("cell_channel") == c:
@@ -1704,7 +1777,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
     def _save_later(self):
         if not hasattr(self, "_save_timer"):
             self._save_timer = QTimer(self); self._save_timer.setSingleShot(True)
-            self._save_timer.timeout.connect(lambda: self.project and self.project.save())
+            self._save_timer.timeout.connect(lambda: self.project and self.project.save(background=True))
         self._save_timer.start(500)
 
     # ================================================================ ④ 细胞识别
@@ -1760,9 +1833,17 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
                            "降低通道识别分辨率会缩小细胞的像素直径。")
         tile_hint.setWordWrap(True)
         settings_layout.addWidget(tile_hint)
-        self.det_rows = QVBoxLayout()
-        settings_layout.addLayout(self.det_rows)
         L.addWidget(self.channel_controls)
+        # 各通道识别参数：宽屏时放进左边“图层”框下方（_place_detection_params），
+        # 图层框收起时退回到这里。
+        self.det_params = QWidget()
+        self.det_rows = QVBoxLayout(self.det_params)
+        self.det_rows.setContentsMargins(0, 0, 0, 0)
+        self.det_forms = {}
+        self._det_collapsed = set()
+        self.det_params_slot = QVBoxLayout()
+        self.det_params_slot.addWidget(self.det_params)
+        L.addLayout(self.det_params_slot)
         pick = QPushButton("框选识别预览区域")
         pick.clicked.connect(self._draw_preview_box)
         clear = QPushButton("使用当前视野")
@@ -1910,9 +1991,9 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
                 sections = [s for s in self.image.sections if s.enabled and self._section_in_scope(self.image,s)]
             for section in sections:
                 x, y, w, h = section.bbox0
-                for tx, ty in det.section_tiles(section, step, tile):
+                for tx, ty, tw, th in det.section_tiles(section, step, tile, equal=local.equal_tiles):
                     l, t = x + tx*step, y + ty*step
-                    r, b = x + min(w, (tx+tile)*step), y + min(h, (ty+tile)*step)
+                    r, b = x + min(w, (tx+tw)*step), y + min(h, (ty+th)*step)
                     boxes[(section.name, l, t, r, b)] = section
                     segments.update(((l,t,r,t), (l,b,r,b), (l,t,l,b), (r,t,r,b)))
         self._sync_tile_boxes(boxes)
@@ -1932,16 +2013,21 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         settings = self.project.detection
         self.tile_size.clear()
         for size in det.TILE_SIZES:
-            label = f"{size} × {size} 原图 px"
+            label = f"{size} × {size} px（降采样通道按模型输入计）"
             self.tile_size.addItem(label + ("（默认）" if size == det.TILE_SIZES[0] else ""), size)
         old_units = (not settings.tile_in_source_pixels and
                      any(det.channel_percent(settings, c) is None for c in settings.channels))
+        downsampled = any(det.channel_percent(settings, c) not in (None, 100) for c in settings.channels)
         if old_units:
             self.tile_size.addItem(f"{settings.tile} × {settings.tile}（当前项目，沿用旧分块）", None)
             self.tile_size.setCurrentIndex(self.tile_size.count() - 1)
+        elif downsampled and not settings.tile_in_model_pixels:
+            # Saved before tiles were sized in model pixels: keep showing that grid until a size is picked.
+            self.tile_size.addItem(f"{settings.tile} × {settings.tile} 原图 px（当前项目，降采样后图块较小、较慢）", None)
+            self.tile_size.setCurrentIndex(self.tile_size.count() - 1)
         else:
             if self.tile_size.findData(settings.tile) < 0:
-                self.tile_size.addItem(f"{settings.tile} × {settings.tile} 原图 px（当前项目）", settings.tile)
+                self.tile_size.addItem(f"{settings.tile} × {settings.tile} px（当前项目）", settings.tile)
             self.tile_size.setCurrentIndex(self.tile_size.findData(settings.tile))
 
     def _select_tile_size(self, index):
@@ -1951,6 +2037,8 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         settings = self.project.detection
         settings.tile = size
         settings.tile_in_source_pixels = True
+        settings.tile_in_model_pixels = True
+        settings.equal_tiles = True
         self._sync_tile_size()
         self._update_tile_grid()
         self._save_later()
@@ -1961,6 +2049,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             wd = it.widget()
             if wd is not None:
                 wd.hide(); wd.setParent(None); wd.deleteLater()
+        self.det_forms = {}
         if not self.project:
             return
         self._load_coloc_controls()
@@ -1979,7 +2068,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             if c in self.project.unused_channels:
                 continue            # “② 脑片拆分”里设为不使用的通道
             p = self.project.detection.channels[c]
-            box = QGroupBox(nm); f = QFormLayout(box)
+            box, f = self._detection_channel_section(c, nm)
             on = QCheckBox("识别这个通道的细胞"); on.setChecked(p.detect)
             amin = QDoubleSpinBox(); amin.setRange(1, 5000); amin.setValue(p.min_area_um2); amin.setSuffix(" µm²")
             imin = QDoubleSpinBox(); imin.setRange(0, 65535); imin.setValue(p.min_intensity)
@@ -2047,6 +2136,38 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             on.toggled.connect(apply)
             on.toggled.connect(self._update_tile_grid)
             self.det_rows.addWidget(box)
+
+    def _detection_channel_section(self, c, name):
+        """可折叠的单通道参数框：点标题展开/收起，折叠状态在本次运行中保留。"""
+        from qtpy.QtWidgets import QFrame, QToolButton
+        section = QWidget()
+        v = QVBoxLayout(section)
+        v.setContentsMargins(0, 2, 0, 2); v.setSpacing(0)
+        head = QToolButton()
+        head.setText(name)
+        head.setAccessibleName(f"{name} 识别参数")
+        head.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        head.setCheckable(True)
+        head.setChecked(c not in self._det_collapsed)
+        head.setArrowType(Qt.DownArrow if head.isChecked() else Qt.RightArrow)
+        head.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        head.setStyleSheet("QToolButton { font-weight: bold; text-align: left; border: none; padding: 3px; }")
+        body = QFrame()
+        body.setFrameShape(QFrame.StyledPanel)
+        form = QFormLayout(body)
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        body.setVisible(head.isChecked())
+
+        def toggled(opened, c=c):
+            head.setArrowType(Qt.DownArrow if opened else Qt.RightArrow)
+            body.setVisible(opened)
+            (self._det_collapsed.discard if opened else self._det_collapsed.add)(c)
+
+        head.toggled.connect(toggled)
+        v.addWidget(head); v.addWidget(body)
+        self.det_forms[c] = form
+        return section, form
 
     def _clear_preview_box(self):
         if "识别选框" in self.viewer.layers:
@@ -2371,8 +2492,10 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         def done(out):
             res, errors, reused = out
             self.project.save(); self._refresh_images(); self._sync_unmix_box(); self._sync_corrected_view()
+            self._coloc_summaries.clear()
             for k_, df in res.items():
-                self._cells_cache[k_] = df
+                if df is not None:
+                    self._cells_cache[k_] = df
             self._draw_cells()
             lines = []
             if section_names:
@@ -2498,7 +2621,7 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
             return refresh_coloc(project, task.report, selection=selection, cancel=task.is_cancelled)
 
         def done(_):
-            self._cells_cache.clear(); self._refresh_coloc_table()
+            self._cells_cache.clear(); self._coloc_summaries.clear(); self._refresh_coloc_table()
             self.roi_counter.schedule()
 
         self.run_task(job, done, label="正在计算共标…")
@@ -2507,17 +2630,63 @@ class MainWindow(ProcessingScopeMixin, UpdateMixin, TeachingMixin, FigureMixin, 
         if not self.project:
             return
         self._load_coloc_controls()
-        frames = []
-        for im in self._view_project().images:
-            df = self.cells_for(im)
-            if df is None or df.empty or "merged_id" not in df.columns:
+        from dataclasses import replace as clone
+        from ..core.coloc_table import image_signature
+        view = self._view_project()
+        names = list(self.project.channel_names)
+        require = self.project.coloc.require_nucleus
+        signatures, missing = [], []
+        for im in view.images:
+            sig = image_signature(view, im, names, require)
+            if sig is None:
                 continue
-            enabled = {s.name for s in im.sections if s.enabled}
-            from ..core.pipeline import drop_excluded
-            cells = merged_cells(drop_excluded(df[df["section"].isin(enabled)], im), len(self.project.channel_names))
-            cells.insert(0, "图片", im.key)
-            frames.append(summarize(cells, self.project.channel_names, ("图片", "section"), require_nucleus=self.project.coloc.require_nucleus))
-        t = pd.concat(frames, ignore_index=True).rename(columns={"section": "脑片"}) if frames else pd.DataFrame()
+            signatures.append(sig)
+            if sig not in self._coloc_summaries:
+                # 后台线程只读这份浅拷贝，界面上继续修改脑片或排除区域不影响正在进行的汇总
+                missing.append((clone(im, sections=list(im.sections), exclusions=list(im.exclusions),
+                                      changed_outlines=dict(im.changed_outlines)), sig))
+        self._coloc_generation += 1
+        if not missing:
+            self._show_coloc_table(signatures)
+            return
+        self.coloc_table.clear()
+        self.coloc_table.setRowCount(1); self.coloc_table.setColumnCount(1)
+        self.coloc_table.setHorizontalHeaderLabels(["状态"])
+        self.coloc_table.setItem(0, 0, QTableWidgetItem(f"正在汇总 {len(missing)} 张图片的共标结果…"))
+        self.coloc_table.resizeColumnsToContents()
+        generation = self._coloc_generation
+
+        def job(task):
+            from ..core.coloc_table import image_summary
+            out = {}
+            for im, sig in missing:
+                if task.is_cancelled():
+                    break
+                out[sig] = image_summary(view, im, names, require)
+            return out
+
+        task = Task(job)
+        self._coloc_jobs.append(task)
+
+        def finished(result):
+            if len(self._coloc_summaries) > 4096:
+                self._coloc_summaries.clear()
+            self._coloc_summaries.update(result)
+            if generation == self._coloc_generation and self.project is not None:
+                self._show_coloc_table(signatures)
+
+        def failed(text):
+            if generation == self._coloc_generation:
+                self.coloc_table.setItem(0, 0, QTableWidgetItem(f"共标汇总出错：{text}"))
+
+        task.finished_ok.connect(finished, Qt.QueuedConnection)
+        task.failed.connect(failed, Qt.QueuedConnection)
+        task.finished.connect(lambda: task in self._coloc_jobs and self._coloc_jobs.remove(task), Qt.QueuedConnection)
+        task.start()
+
+    def _show_coloc_table(self, signatures):
+        from ..core.coloc_table import combine
+        t = combine(self._coloc_summaries.get(sig) for sig in signatures)
         self.coloc_table.clear()
         self.coloc_table.setRowCount(len(t)); self.coloc_table.setColumnCount(len(t.columns))
         self.coloc_table.setHorizontalHeaderLabels([str(c) for c in t.columns])

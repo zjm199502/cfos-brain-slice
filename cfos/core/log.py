@@ -65,3 +65,20 @@ def friendly(e: BaseException) -> str:
     if any(ch > "一" for ch in msg):  # 本软件自己抛出的中文说明
         return msg
     return f"程序出错（{type(e).__name__}: {msg[:200]}）。"
+
+
+_SWALLOWED: dict = {}
+
+
+def swallowed(what: str = ""):
+    """在 except 里调用：记录一个被有意忽略的异常（不影响软件继续运行）。
+    每个位置第一次写完整的出错信息，之后只计数，避免日志被反复出现的同一个问题刷满。"""
+    import traceback
+    frame = sys._getframe(1)
+    where = f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}"
+    n = _SWALLOWED.get(where, 0) + 1
+    _SWALLOWED[where] = n
+    if n == 1:
+        log.info("已忽略的异常（%s%s）\n%s", where, f"，{what}" if what else "", traceback.format_exc().rstrip())
+    elif n in (10, 100, 1000):
+        log.info("已忽略的异常（%s）累计 %d 次", where, n)

@@ -63,6 +63,101 @@ def _check_czi_channels(expected: list[str] | tuple[str, ...], actual: list[str]
                      f"当前文件为 {' / '.join(actual)}。请在 ZEN 统一通道顺序和名称，或使用独立项目。")
 
 
+
+def _dumps(obj) -> str:
+    # 紧凑格式：大项目的轮廓坐标很多，带缩进时文件大一倍、写得更慢
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _dump_project(payload: dict, f):
+    """分块写出项目文件，结果与 json.dump 相同（键的顺序不同）。
+    json 的 C 编码器整段执行期间不释放 GIL；按脑片分块写，后台保存时界面线程可以穿插运行，不会卡住。"""
+    f.write('{"images":[')
+    for i, im in enumerate(payload.get("images", [])):
+        head = _dumps({k: v for k, v in im.items() if k != "sections"})
+        f.write(("," if i else "") + head[:-1] + ("," if len(head) > 2 else "") + '"sections":[')
+        for j, sec in enumerate(im.get("sections", [])):
+            f.write(("," if j else "") + _dumps(sec))
+        f.write("]}")
+    f.write("]")
+    for k, v in payload.items():
+        if k != "images":
+            f.write("," + _dumps(k) + ":" + _dumps(v))
+    f.write("}")
+
+
+class _ProjectWriter:
+    """项目文件写盘：同一项目只保留最新的待写内容；后台写和立即写按顺序进行，旧内容不会覆盖新内容。"""
+
+    def __init__(self):
+        import threading
+        self._cond = threading.Condition()
+        self._write_lock = threading.Lock()
+        self._pending: dict[Path, dict] = {}
+        self._busy = False
+        self._thread = None
+        self._backed_up: set[Path] = set()
+
+    def submit(self, folder: Path, payload: dict):
+        import threading
+        with self._cond:
+            self._pending[Path(folder)] = payload
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, name="cfos-project-save", daemon=True)
+                self._thread.start()
+            self._cond.notify_all()
+
+    def write_now(self, folder: Path, payload: dict):
+        folder = Path(folder)
+        with self._cond:
+            self._pending.pop(folder, None)  # 更新的内容马上写，排队中的旧内容作废
+        with self._write_lock:
+            self._write(folder, payload)
+
+    def flush(self):
+        with self._cond:
+            while self._pending or self._busy:
+                self._cond.wait()
+
+    def _run(self):
+        import logging
+        while True:
+            with self._cond:
+                if not self._pending:
+                    self._thread = None
+                    self._cond.notify_all()
+                    return
+                folder = next(iter(self._pending))
+                payload = self._pending.pop(folder)
+                self._busy = True
+            try:
+                with self._write_lock:
+                    self._write(folder, payload)
+            except Exception:  # noqa: BLE001  后台线程里出错只能记日志
+                logging.getLogger("cfos").exception("后台保存项目文件失败：%s", folder)
+            finally:
+                with self._cond:
+                    self._busy = False
+                    self._cond.notify_all()
+
+    def _write(self, folder: Path, payload: dict):
+        tmp = folder / (PROJECT_FILE + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            _dump_project(payload, f)
+        target = folder / PROJECT_FILE
+        if target.exists() and folder not in self._backed_up:
+            # 每次打开软件只备份一次：保留本次修改之前的版本，项目文件损坏时可以恢复
+            try:
+                import shutil
+                shutil.copy2(target, folder / (PROJECT_FILE + ".bak"))
+                self._backed_up.add(folder)
+            except OSError:
+                pass
+        tmp.replace(target)
+
+
+_WRITER = _ProjectWriter()
+
 @dataclass
 class ImageEntry:
     path: str
@@ -248,6 +343,7 @@ class Project:
     export_region_set: str = ""        # 导出哪些脑区：见 core/region_sets.py（空 = 旧项目，按上面两项）
     export_hemisphere: str = DEFAULT_EXPORT_HEMISPHERE
     export_intensity: bool = False     # 导出时统计脑区平均荧光强度（要读原图，较慢；v0.8.2 起默认不算）
+    section_spacing_um: float = 0.0   # 同一动物相邻两张脑片的实际间距（µm，0 = 不知道）；自动配准按它约束前后位置
     samples: dict = field(default_factory=dict)   # 实验分组：{"图片/脑片": {"animal": 动物编号, "group": 组别}}
     stats: dict = field(default_factory=dict)     # 组间统计参数（stats.StatsParams 的字典）
     network: dict = field(default_factory=dict)   # 功能网络分析参数（network.NetParams 的字典）
@@ -430,13 +526,19 @@ class Project:
         d.mkdir(parents=True, exist_ok=True)
         return d
 
-    def save(self):
+    def save(self, background: bool = False):
+        """保存项目文件。background=True 时在界面线程只做快照，序列化和写盘放到后台线程。"""
         self.folder.mkdir(parents=True, exist_ok=True)
         from .relocate import rel_path, file_size
+        # 原图可能在移动硬盘或网络盘上：每个路径每次打开项目只检查一次，不在每次保存时逐张访问磁盘。
+        located = self.__dict__.setdefault("_located", {})
         for im in self.images:
+            if located.get(id(im)) == im.path:
+                continue
             if Path(im.path).exists():  # 只在能找到原图时更新，避免把找不到的记录覆盖掉
                 im.rel = rel_path(im.path, self.folder)
                 im.size = file_size(im.path) or im.size
+                located[id(im)] = im.path
         d = {
             "version": 1, "reserved_keys": self.reserved_keys,
             "images": [im.to_dict() for im in self.images],
@@ -449,6 +551,8 @@ class Project:
                 "resolution_percent": self.detection.resolution_percent, "pixel_um": self.detection.pixel_um,
                 "tile": self.detection.tile,
                 "tile_in_source_pixels": self.detection.tile_in_source_pixels,
+                "tile_in_model_pixels": self.detection.tile_in_model_pixels,
+                "equal_tiles": self.detection.equal_tiles,
                 "overlap": self.detection.overlap,
                 "channels": {str(k): v.to_dict() for k, v in self.detection.channels.items()},
             },
@@ -462,6 +566,7 @@ class Project:
             "export_region_ids": self.export_region_ids,
             "export_hemisphere": self.export_hemisphere,
             "export_intensity": self.export_intensity,
+            "section_spacing_um": self.section_spacing_um,
             "samples": self.samples, "stats": self.stats, "grading": self.grading, "network": self.network,
             "figure": self.figure,
             "accuracy": self.accuracy,
@@ -471,20 +576,25 @@ class Project:
         }
         from . import slide_io
         slide_io.Z_MODE = self.z_mode
-        tmp = self.folder / (PROJECT_FILE + ".tmp")
-        tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
-        target = self.folder / PROJECT_FILE
-        if target.exists():  # 保留上一个版本，项目文件损坏时可以恢复
-            try:
-                import shutil
-                shutil.copy2(target, self.folder / (PROJECT_FILE + ".bak"))
-            except OSError:
-                pass
-        tmp.replace(target)
+        if background:
+            # 后台线程序列化时界面可能还在修改设置：除了已经是新副本的脑片列表，其余部分先复制一份。
+            import copy
+            images = d.pop("images")
+            d = copy.deepcopy(d)
+            d["images"] = [{**copy.deepcopy({k: v for k, v in im.items() if k != "sections"}),
+                            "sections": im["sections"]} for im in images]
+            _WRITER.submit(self.folder, d)
+        else:
+            _WRITER.write_now(self.folder, d)
+
+    def wait_saved(self):
+        """等待后台保存写完（关闭项目、退出软件前调用）。"""
+        _WRITER.flush()
 
     @staticmethod
     def load(folder: str | Path) -> "Project":
         folder = Path(folder)
+        _WRITER.flush()  # 同一项目还有后台保存没写完时，先等它写完再读
         try:
             d = json.loads((folder / PROJECT_FILE).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -517,6 +627,9 @@ class Project:
             resolution_percent=det.get("resolution_percent"), pixel_um=det.get("pixel_um", 0.5),
             tile=det.get("tile", 2048), overlap=det.get("overlap", 96),
             tile_in_source_pixels=det.get("tile_in_source_pixels", det.get("resolution_percent") is not None),
+            # Older projects keep their saved grid (and results) until a tile size is picked again.
+            tile_in_model_pixels=det.get("tile_in_model_pixels", False),
+            equal_tiles=det.get("equal_tiles", False),
             channels={int(k): ChannelParams.from_dict(v, p.channel_names[int(k)] if int(k) < len(p.channel_names) else "") for k, v in det.get("channels", {}).items()})
         p.coloc = ColocParams(**{k: v for k, v in d.get("coloc", {}).items() if k in ColocParams.__dataclass_fields__})
         p.thickness = d.get("thickness", "thin")
@@ -568,6 +681,10 @@ class Project:
             p.export_hemisphere = mode
         p.export_intensity = bool(d.get("export_intensity", False))
         p.samples = d.get("samples", {})
+        try:
+            p.section_spacing_um = max(0.0, float(d.get("section_spacing_um") or 0.0))
+        except (TypeError, ValueError):
+            p.section_spacing_um = 0.0
         p.stats = d.get("stats", {})
         p.grading = d.get("grading", {})
         p.network = d.get("network", {})
@@ -641,7 +758,9 @@ class Project:
         """不含图片的参数（识别、共标、显示、厚度、z-stack），可以保存成模板给别的项目用。"""
         return {"kind": "cfos参数模板", "version": 1, "channel_names": self.channel_names,
                 "detection": {"resolution_percent": self.detection.resolution_percent, "pixel_um": self.detection.pixel_um, "tile": self.detection.tile,
-                              "tile_in_source_pixels": self.detection.tile_in_source_pixels, "overlap": self.detection.overlap,
+                              "tile_in_source_pixels": self.detection.tile_in_source_pixels,
+                              "tile_in_model_pixels": self.detection.tile_in_model_pixels,
+                              "equal_tiles": self.detection.equal_tiles, "overlap": self.detection.overlap,
                               "channels": {str(k): v.to_dict() for k, v in self.detection.channels.items()}},
                 "coloc": self.coloc.to_dict(), "thickness": self.thickness, "z_mode": self.z_mode,
                 "unused_channels": self.unused_channels,
@@ -670,6 +789,8 @@ class Project:
         if "tile" in det:
             self.detection.tile = det["tile"]
             self.detection.tile_in_source_pixels = det.get("tile_in_source_pixels", det.get("resolution_percent") is not None)
+            self.detection.tile_in_model_pixels = det.get("tile_in_model_pixels", False)
+            self.detection.equal_tiles = det.get("equal_tiles", False)
         if "overlap" in det:
             self.detection.overlap = det["overlap"]
         chs = det.get("channels", {})
@@ -874,65 +995,82 @@ class Project:
     # ---------- 结果 ----------
     # v0.8.1 起结果文件改用紧凑格式（见 core/contours.py），换了文件名：
     # 旧版本软件（比如“恢复到安装时的版本”之后）看不懂新格式，换名可以让它当作“还没识别”，而不是出错。
+    # v1.0.4 起改为 npz + JSON（见 core/result_store.py），不再用 pickle；旧的 .pkl 结果照样能读，读到时顺手转换。
     def cells_path(self, image: ImageEntry) -> Path:
+        from .result_store import SUFFIX
+        return self.results_dir / f"{image.key}_cells{SUFFIX}"
+
+    def _v2_cells_path(self, image: ImageEntry) -> Path:
         return self.results_dir / f"{image.key}_cells.v2.pkl"
 
     def _old_cells_path(self, image: ImageEntry) -> Path:
         return self.results_dir / f"{image.key}_cells.pkl"
+
+    def cells_paths(self, image: ImageEntry) -> list[Path]:
+        """所有可能的结果文件，新格式在前。"""
+        return [self.cells_path(image), self._v2_cells_path(image), self._old_cells_path(image)]
 
     def has_cells(self, image: ImageEntry) -> bool:
         if image.changed_outlines:
             from .workflow_status import current_cell_summary
             summary = current_cell_summary(self, image)
             return bool(summary and summary[0])
-        return self.cells_path(image).exists() or self._old_cells_path(image).exists()
-
-    @staticmethod
-    def _dump(p: Path, obj):
-        import pickle
-        tmp = p.with_suffix(".tmp")
-        with open(tmp, "wb") as f:
-            pickle.dump(obj, f, protocol=pickle.HIGHEST_PROTOCOL)
-        tmp.replace(p)
+        return any(p.exists() for p in self.cells_paths(image))
 
     def save_cells(self, image: ImageEntry, df: pd.DataFrame):
-        from .contours import pack
+        from . import result_store
         from .workflow_status import save_cell_summary
         path = self.cells_path(image)
         df.attrs["result_outlines"] = {name: key for name,key in image.changed_outlines.items() if key}
-        self._dump(path, pack(df))
+        result_store.save(path, df)
         save_cell_summary(path, df)
-        old = self._old_cells_path(image)
-        if old.exists():
-            old.unlink()
+        for old in (self._v2_cells_path(image), self._old_cells_path(image)):
+            if old.exists():
+                old.unlink()
 
     # 每张脑片的原始识别结果（未按阈值筛选），用于中断后继续、改阈值后不重新识别
     def part_path(self, image: ImageEntry, section_name: str) -> Path:
+        from .result_store import SUFFIX
         d = self.results_dir / "parts" / image.key
         d.mkdir(parents=True, exist_ok=True)
-        return d / f"{section_name}.v2.pkl"
+        return d / f"{section_name}{SUFFIX}"
+
+    def _v2_part_path(self, image: ImageEntry, section_name: str) -> Path:
+        return self.results_dir / "parts" / image.key / f"{section_name}.v2.pkl"
 
     def _old_part_path(self, image: ImageEntry, section_name: str) -> Path:
         return self.results_dir / "parts" / image.key / f"{section_name}.pkl"
 
     def save_part(self, image: ImageEntry, section, signature: str, df: pd.DataFrame):
-        from .contours import pack
-        self._dump(self.part_path(image, section.name),
-                   {"signature": signature, "outline": image.changed_outlines.get(section.name),
-                    "bbox0": tuple(section.bbox0), **pack(df)})
-        old = self._old_part_path(image, section.name)
-        if old.exists():
-            old.unlink()
+        from . import result_store
+        from .workflow_status import save_part_box
+        path = self.part_path(image, section.name)
+        outline = image.changed_outlines.get(section.name)
+        result_store.save(path, df, {"signature": signature, "outline": outline, "bbox0": tuple(section.bbox0)})
+        save_part_box(path, section.bbox0, outline)
+        for old in (self._v2_part_path(image, section.name), self._old_part_path(image, section.name)):
+            if old.exists():
+                old.unlink()
 
     def load_part(self, image: ImageEntry, section, signature: str | None = None):
         import pickle
+        from . import result_store
         from .contours import normalize, unpack
-        p = self.part_path(image, section.name)
-        if not p.exists():
-            p = self._old_part_path(image, section.name)
-            if not p.exists():
-                return None
+        candidates = [self.part_path(image, section.name), self._v2_part_path(image, section.name),
+                      self._old_part_path(image, section.name)]
+        p = next((c for c in candidates if c.exists()), None)
+        if p is None:
+            return None
         try:
+            if p.name.endswith(result_store.SUFFIX):
+                extra = result_store.load_extra(p)
+                if extra.get("outline") != image.changed_outlines.get(section.name):
+                    return None
+                if tuple(extra.get("bbox0", ())) != tuple(section.bbox0):
+                    return None
+                if signature is not None and extra.get("signature") != signature:
+                    return None
+                return result_store.load(p)[0]
             with open(p, "rb") as f:
                 d = pickle.load(f)
             if d.get("outline") != image.changed_outlines.get(section.name):
@@ -941,23 +1079,52 @@ class Project:
                 return None
             if signature is not None and d.get("signature") != signature:
                 return None
-            return unpack(d) if d.get("format") else normalize(d["cells"])
+            df = unpack(d) if d.get("format") else normalize(d["cells"])
+            try:   # 旧格式顺手转换成新格式（失败也不影响这次读取）
+                self.save_part(image, section, d.get("signature"), df)
+            except Exception:  # noqa: BLE001
+                from .log import log
+                log.exception("原始识别缓存转换为新格式失败：%s", p)
+            return df
         except (OSError, EOFError, pickle.UnpicklingError, ValueError, TypeError,
                 AttributeError, KeyError, IndexError, ImportError):
             return None
 
+    def _convert_cells(self, image: ImageEntry, df):
+        """把读到的旧 pickle 结果另存为新格式；写不了（只读盘等）就继续用旧文件。"""
+        from . import result_store
+        from .workflow_status import save_cell_summary
+        if df is None:
+            return
+        try:
+            path = self.cells_path(image)
+            result_store.save(path, df)
+            save_cell_summary(path, df)
+            for old in (self._v2_cells_path(image), self._old_cells_path(image)):
+                if old.exists():
+                    old.unlink()
+        except Exception:  # noqa: BLE001
+            from .log import log
+            log.exception("细胞结果转换为新格式失败：%s", image.key)
+
     def load_cells(self, image: ImageEntry) -> pd.DataFrame | None:
         import pickle
+        from . import result_store
         from .contours import normalize, unpack
         p = self.cells_path(image)
         if p.exists():
-            with open(p, "rb") as f:
-                df = unpack(pickle.load(f))
+            df = result_store.load(p)[0]
         else:
-            p = self._old_cells_path(image)
-            if not p.exists():
-                return None
-            df = normalize(pd.read_pickle(p))
+            p = self._v2_cells_path(image)
+            if p.exists():
+                with open(p, "rb") as f:
+                    df = unpack(pickle.load(f))
+            else:
+                p = self._old_cells_path(image)
+                if not p.exists():
+                    return None
+                df = normalize(pd.read_pickle(p))
+            self._convert_cells(image, df)
         stale = image.stale_result_names(df.attrs.get("result_outlines", {}))
         if not stale:
             return df
