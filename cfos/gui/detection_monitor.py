@@ -121,14 +121,65 @@ class DetectionMonitor(QGroupBox):
         self.task_name = ""
         self.last_message = ""
 
+        # 整个项目：总进度、累计用时、预计剩余（放在最上面）
+        self.project_overall = None
+        self.project_bar = QProgressBar()
+        self.project_bar.setRange(0, 1000)
+        self.project_bar.setFormat("项目总进度 %p%")
+        self.project_bar.setAccessibleName("项目总进度")
+        self.project_line = QLabel()
+        self.project_line.setWordWrap(True)
+        self.project_bar.hide(); self.project_line.hide()
+        layout.insertWidget(0, self.project_line)
+        layout.insertWidget(0, self.project_bar)
+
+    def _phase_eta(self, now):
+        if self.done > 0 and self.total > self.done:
+            return (now - self.phase_started) * (self.total - self.done) / self.done
+        return None
+
     def _elapsed(self):
         if self.task_started is None:
             return
         now = monotonic()
-        eta = "估算中"
-        if self.done > 0 and self.total > self.done:
-            eta = clock_text((now - self.phase_started) * (self.total - self.done) / self.done)
+        phase = self._phase_eta(now)
+        eta = "估算中" if phase is None else clock_text(phase)
         self.total_time.setText(f"{self.task_name}　已用 {clock_text(now-self.task_started)}　当前阶段预计剩余 {eta}")
+        self._show_project(now)
+
+    def set_project_overall(self, overall):
+        """overall 为 core.project_progress.Overall；None 表示没有打开项目。"""
+        self.project_overall = overall
+        self._show_project(monotonic())
+
+    def _show_project(self, now):
+        from ..core.project_progress import duration_text
+        ov = self.project_overall
+        if ov is None:
+            self.project_bar.hide(); self.project_line.hide()
+            return
+        running = now - self.task_started if self.task_started is not None else 0.0
+        value = int(round(1000 * ov.fraction()))
+        if value != self.project_bar.value():
+            self.project_bar.setValue(value)
+        remaining, unknown = ov.remaining_seconds()
+        if remaining is not None and remaining <= 0:
+            left = "已全部完成"
+        elif remaining is None:
+            left = f"预计剩余 估算中（{'、'.join(unknown)}还没有实测用时）"
+        else:
+            # 正在运行的任务会推进这些步骤：边做边扣掉已经用掉的时间，但不少于当前阶段的剩余时间
+            left_s = remaining - running
+            phase = self._phase_eta(now) if self.task_started is not None else None
+            if phase is not None:
+                left_s = max(left_s, phase)
+            left = f"预计剩余 约 {duration_text(max(left_s, 1))}"
+        counts = ov.counts_text()
+        text = f"项目总用时 {duration_text(ov.elapsed + running)}　{left}" + (f"\n{counts}" if counts else "")
+        if text != self.project_line.text():
+            self.project_line.setText(text)
+            self.project_bar.setAccessibleDescription(text)
+        self.project_bar.show(); self.project_line.show()
 
     def report(self, done, total, text):
         if self.task_started is None:
@@ -176,6 +227,7 @@ class DetectionMonitor(QGroupBox):
             self.overall.setValue(1)
         summary = f"{self.task_name}　实际用时 {elapsed}"
         self.total_time.setText(summary)
+        self._show_project(monotonic())
         self.note(summary)
         if not self.rows:
             self.section.setText(message if message else "任务已完成")

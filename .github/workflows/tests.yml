@@ -56,3 +56,4 @@ jobs:
           xvfb-run -a python tests/run.py tests/registration_review_gui_smoke.py "$RUNNER_TEMP/review"
           xvfb-run -a python tests/run.py tests/clear_results_gui_smoke.py "$RUNNER_TEMP/clear"
           xvfb-run -a python tests/run.py tests/detection_params_sidebar_gui.py "$RUNNER_TEMP/params"
+          xvfb-run -a python tests/run.py tests/project_overall_gui.py "$RUNNER_TEMP/overall"
