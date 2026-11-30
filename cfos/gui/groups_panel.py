@@ -29,8 +29,6 @@ class GroupsMixin:
                          "要做“脑区活动与行为相关”时，再填“行为分数”（每只动物一个数，如冻结时间 %；"
                          "填在这只动物的任意一行即可）。\n"
                          "可以在表格里直接双击修改；也可以选中多行后点“把选中的设为…”，或导出到 Excel 填好再导入。"))
-        self.st_test_tip = ("两组比较使用 Welch t 检验或 Mann–Whitney U 检验。\n"
-                            "三组及以上按所选方法增加总体检验，并保留各组与对照组的比较。")
         self.grp_table = QTableWidget(0, 5)
         self.grp_table.setHorizontalHeaderLabels(["图片", "脑片", "动物编号", "组别", "行为分数"])
         self.grp_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
@@ -50,13 +48,15 @@ class GroupsMixin:
 
         box = QGroupBox("组间比较"); f = QFormLayout(box)
         self.st_metric = QComboBox()
-        self.st_test = QComboBox()
-        self.st_test.addItem("Welch t 检验", "welch")
-        self.st_test.addItem("Mann-Whitney U（非参数）", "mannwhitney")
-        self.st_test.setToolTip(self.st_test_tip)
+        self.st_test = QLabel()
+        self.st_test.setWordWrap(True)
+        self.st_test.setToolTip("每个脑区单独检验一次。两组用 t 检验（Welch，不假定方差相等）；"
+                                "三组及以上用单因素方差分析（Welch ANOVA），所有组一起比较。\n"
+                                "结果报告原始 p 值，不做多重比较校正，也不报告倍数变化。")
         self.st_group_count = QLabel()
         self.st_group_count.setWordWrap(True)
         self.st_ctrl = QComboBox()
+        self.st_ctrl.setToolTip("对照组在表格和图里排在最前面；检验本身是所有组一起比较，不受影响。")
         self.st_hemi = QComboBox(); self.st_hemi.addItems(["左右合计", "左", "右"])
         self.st_area = QDoubleSpinBox(); self.st_area.setRange(0, 10); self.st_area.setDecimals(3)
         self.st_area.setSingleStep(0.01); self.st_area.setSuffix(" mm²")
@@ -64,8 +64,8 @@ class GroupsMixin:
         from .region_scope import RegionScopeBox
         self.st_scope = RegionScopeBox(with_layers=False)
         self.st_scope.changed.connect(self._save_stats_scope)
-        self.st_scope.setToolTip("比较的脑区越多，多重比较校正越严格，越难得到显著结果。\n"
-                                 "“常用脑区”互不重叠、粗细适中，是文献里最常用的做法。")
+        self.st_scope.setToolTip("“常用脑区”互不重叠、粗细适中，是文献里最常用的做法。\n"
+                                 "点“查看会列出哪些脑区…”可以看到每个脑区包含哪些下级结构。")
         f.addRow("当前范围", self.st_group_count)
         f.addRow("比较的指标", self.st_metric); f.addRow("统计方法", self.st_test); f.addRow("对照组", self.st_ctrl)
         f.addRow("半脑", self.st_hemi); f.addRow("最小面积", self.st_area); f.addRow("比较哪些脑区", self.st_scope)
@@ -213,7 +213,6 @@ class GroupsMixin:
         if sp.metric:
             self.st_metric.setCurrentText(sp.metric)
         self.st_metric.blockSignals(False)
-        self.st_test.setCurrentIndex(max(0, self.st_test.findData(sp.test)))
         groups = self._set_stat_groups(rows, sp.control)
         self.st_hemi.setCurrentText(sp.hemisphere)
         self.st_area.setValue(sp.min_area_mm2)
@@ -267,14 +266,12 @@ class GroupsMixin:
             self.st_ctrl.setCurrentText(control)
         count = len(groups)
         if count >= 3:
-            self.st_group_count.setText(f"已识别 {count} 个组，将进行多组总体检验及各组与对照组的比较。")
-            methods = ["Welch ANOVA（总体）及 Welch t", "Kruskal–Wallis（总体）及 Mann–Whitney U"]
+            self.st_group_count.setText(f"已识别 {count} 个组，每个脑区做一次单因素方差分析。")
+            self.st_test.setText("单因素方差分析（Welch ANOVA），报告原始 p 值")
         else:
-            text = "将进行两组比较。" if count == 2 else "请为至少两组填写动物编号和组别。"
+            text = "每个脑区做一次 t 检验。" if count == 2 else "请为至少两组填写动物编号和组别。"
             self.st_group_count.setText(f"已识别 {count} 个组，{text}")
-            methods = ["Welch t 检验", "Mann–Whitney U（非参数）"]
-        for i, method in enumerate(methods):
-            self.st_test.setItemText(i, method)
+            self.st_test.setText("两组：t 检验（Welch）；三组及以上：单因素方差分析。报告原始 p 值")
         return groups
 
     def _grp_set_selected(self, what):
@@ -362,7 +359,7 @@ class GroupsMixin:
 
     def _stats_params(self) -> StatsParams:
         from ..core.region_sets import CUSTOM
-        sp = StatsParams(metric=self.st_metric.currentText(), test=self.st_test.currentData(),
+        sp = StatsParams(metric=self.st_metric.currentText(),
                          control=self.st_ctrl.currentText(), hemisphere=self.st_hemi.currentText(),
                          min_area_mm2=self.st_area.value(),
                          region_set=self.st_scope.mode(), region_ids=self.st_scope.region_ids())

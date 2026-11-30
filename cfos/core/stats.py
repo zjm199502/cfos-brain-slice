@@ -3,7 +3,7 @@
 数据流：按脑区×脑片（每张脑片每个脑区的细胞数和面积）
   → 按动物汇总（同一动物的所有脑片细胞数相加、面积相加，再算密度）
   → 按组汇总（各组动物的平均值、标准误、动物数）
-  → 组间比较（每个脑区一个检验，Benjamini-Hochberg 校正多重比较）
+  → 组间比较（每个脑区一个检验：两组用 t 检验，三组及以上用单因素方差分析；报告原始 p 值）
 统计单位是“动物”，不是脑片，避免把同一只动物的多张脑片当作独立样本（伪重复）。
 """
 from __future__ import annotations
@@ -23,13 +23,13 @@ KEY_COLS = ["脑区缩写", "脑区名称", "层级", "半脑"]
 @dataclass
 class StatsParams:
     metric: str = ""                # 比较的指标，例如 "Red+ 密度 (个/mm²)"；空 = 第一个标记物通道的密度
-    test: str = "welch"             # welch = Welch t 检验；mannwhitney = Mann-Whitney U（非参数）
-    control: str = ""               # 对照组名称；多组时其他各组分别和它比较；空 = 第一个组
+    test: str = "auto"              # 固定：两组 t 检验，三组及以上单因素方差分析（旧项目里的其他取值会被忽略）
+    control: str = ""               # 对照组名称：只决定表格和图里各组的先后顺序；空 = 第一个组
     hemisphere: str = "左右合计"     # 左右合计 / 左 / 右
     min_area_mm2: float = 0.05      # 每只动物在这个脑区至少有多少面积才纳入统计（太小的区域密度不可靠）
     max_depth: int = 0              # 只比较不超过第几级的脑区（0 = 全部）
     region_set: str = ""             # 比较哪些脑区：见 core/region_sets.py（空 = 旧设置，按 max_depth）
-    alpha: float = 0.05             # 校正后 q 值小于它算显著
+    alpha: float = 0.05             # p 值小于它算显著（不做多重比较校正）
     region_ids: list[int] = field(default_factory=list)
 
     def to_dict(self):
@@ -163,64 +163,39 @@ def bh_fdr(p: np.ndarray) -> np.ndarray:
     return q
 
 
-def _test(a: np.ndarray, b: np.ndarray, test: str):
-    a, b = a[np.isfinite(a)], b[np.isfinite(b)]
-    if len(a) < 2 or len(b) < 2:
-        return np.nan
-    if test == "mannwhitney":
-        return float(st.mannwhitneyu(a, b, alternative="two-sided").pvalue)
-    if np.all(a == a[0]) and np.all(b == b[0]):
-        return 1.0 if a[0] == b[0] else np.nan
-    return float(st.ttest_ind(a, b, equal_var=False).pvalue)
-
-
 def eligible_rows(animal: pd.DataFrame, params: StatsParams) -> pd.DataFrame:
     a = animal[animal["半脑"] == params.hemisphere]
     a = _RS.filter_table(a, params.region_set, params.max_depth, region_ids=params.region_ids)
     return a.loc[a["面积 (mm²)"] >= params.min_area_mm2]
 
 
-def _apply_fdr(table: pd.DataFrame, alpha: float):
-    table["q 值 (FDR 校正)"] = bh_fdr(table["p 值"].to_numpy())
-    table["显著"] = np.where(table["q 值 (FDR 校正)"] < alpha, "是", "")
+def test_name(n_groups: int) -> str:
+    return "t 检验（Welch，不假定方差相等）" if n_groups == 2 else "单因素方差分析（Welch ANOVA，不假定方差相等）"
 
 
-def _overall_comparison(eligible: pd.DataFrame, groups: list[str], params: StatsParams) -> pd.DataFrame:
-    """One omnibus test per region, using the same expected groups for every region."""
-    rows = []
-    rank_test = params.test == "mannwhitney"
-    for key, region in eligible.groupby(KEY_COLS, dropna=False):
-        values = []
-        row = dict(zip(KEY_COLS, key))
-        row["检验"] = "Kruskal–Wallis H" if rank_test else "Welch ANOVA"
-        for group in groups:
-            v = region.loc[region["组别"] == group, params.metric].to_numpy(float)
-            v = v[np.isfinite(v)]
-            values.append(v)
-            row[f"{group} 动物数"] = len(v)
-        statistic = p = np.nan
-        note = ""
-        if any(len(v) < 2 for v in values):
-            note = "未检验：至少一组的有效动物数不足 2"
-        elif all(np.all(v == values[0][0]) for v in values):
-            note = "未检验：所有动物的数值相同"
-        elif not rank_test and any(np.all(v == v[0]) for v in values):
-            note = "未检验：至少一组的组内方差为零"
-        else:
-            result = st.kruskal(*values) if rank_test else st.f_oneway(*values, equal_var=False)
-            statistic, p = result.statistic, result.pvalue
-            if rank_test and any(len(v) < 5 for v in values):
-                note = "有组少于 5 只动物，卡方近似需谨慎解释"
-        rows.append({**row, "统计量": statistic, "p 值": p, "说明": note})
-    result = pd.DataFrame(rows)
-    if not result.empty:
-        _apply_fdr(result, params.alpha)
-        result = result.sort_values("p 值", kind="stable").reset_index(drop=True)
-    return result
+def _test_region(values: list[np.ndarray]):
+    """返回 (统计量, 自由度文字, p 值, 说明)。两组 Welch t 检验；三组及以上 Welch 单因素方差分析。"""
+    if any(len(v) < 2 for v in values):
+        return np.nan, "", np.nan, "未检验：至少一组的有效动物数不足 2"
+    if all(np.all(v == values[0][0]) for v in values):
+        return np.nan, "", 1.0, "所有动物的数值相同"
+    if any(np.all(v == v[0]) for v in values):
+        return np.nan, "", np.nan, "未检验：至少一组的组内方差为零"
+    if len(values) == 2:
+        r = st.ttest_ind(values[1], values[0], equal_var=False)
+        df = getattr(r, "df", np.nan)
+        return float(r.statistic), (f"{float(df):.1f}" if np.isfinite(df) else ""), float(r.pvalue), ""
+    r = st.f_oneway(*values, equal_var=False)
+    # Welch ANOVA 的自由度：k-1 和 Welch 校正后的分母自由度
+    k = len(values)
+    w = np.array([len(v) / v.var(ddof=1) for v in values])
+    lam = (((1 - w / w.sum()) ** 2) / np.array([len(v) - 1 for v in values])).sum()
+    df2 = (k ** 2 - 1) / (3 * lam) if lam > 0 else np.nan
+    return float(r.statistic), f"{k - 1}, {df2:.1f}" if np.isfinite(df2) else f"{k - 1}", float(r.pvalue), ""
 
 
 def compare_groups(animal: pd.DataFrame, params: StatsParams, groups=None) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """返回 (按组汇总, 组间比较)。组间比较：每个“对照组 vs 其他组”一组行，每行一个脑区。"""
+    """返回 (按组汇总, 组间比较)。组间比较每行一个脑区：两组 t 检验，三组及以上单因素方差分析。"""
     if animal.empty:
         return pd.DataFrame(), pd.DataFrame()
     m = params.metric or next((c for c in animal.columns if c.endswith("密度 (个/mm²)")), None)
@@ -231,8 +206,13 @@ def compare_groups(animal: pd.DataFrame, params: StatsParams, groups=None) -> tu
     return _compare_eligible(a, params, m, groups)
 
 
+def ordered_groups(groups, control):
+    ctrl = control if control in groups else (groups[0] if groups else "")
+    return [g for g in [ctrl, *[g for g in groups if g != ctrl]] if g]
+
+
 def _compare_eligible(a, params, m, groups):
-    ctrl = params.control if params.control in groups else (groups[0] if groups else "")
+    groups = ordered_groups(list(groups), params.control)
     # 按组汇总
     rows = []
     for (grp, *k), g in a.groupby(["组别"] + KEY_COLS, dropna=False):
@@ -243,39 +223,36 @@ def _compare_eligible(a, params, m, groups):
                             "标准差": v.std(ddof=1) if len(v) > 1 else np.nan,
                             "各动物数值": "、".join(f"{x:.1f}" for x in v)}))
     gsum = pd.DataFrame(rows)
-    # 组间比较
-    comps = []
-    for other in [g for g in groups if g != ctrl]:
-        rows = []
-        for k, g in a[a["组别"].isin([ctrl, other])].groupby(KEY_COLS, dropna=False):
-            va = g.loc[g["组别"] == ctrl, m].to_numpy(float)
-            vb = g.loc[g["组别"] == other, m].to_numpy(float)
-            va, vb = va[np.isfinite(va)], vb[np.isfinite(vb)]
-            ma, mb = va.mean() if len(va) else np.nan, vb.mean() if len(vb) else np.nan
-            rows.append(dict(zip(KEY_COLS, k), **{
-                "比较": f"{other} vs {ctrl}",
-                "对照组": ctrl, "比较组": other,
-                f"{ctrl} 平均": ma, f"{ctrl} 动物数": len(va),
-                f"{other} 平均": mb, f"{other} 动物数": len(vb),
-                "倍数变化": mb / ma if ma and not np.isnan(ma) else np.nan,
-                "log2 倍数变化": np.log2((mb + 1e-9) / (ma + 1e-9)) if ma > 0 or mb > 0 else np.nan,
-                "p 值": _test(va, vb, params.test)}))
-        c = pd.DataFrame(rows)
-        if c.empty:
-            continue
-        comps.append(c.sort_values("p 值"))
-    comp = pd.concat(comps, ignore_index=True) if comps else pd.DataFrame()
+    # 组间比较：每个脑区一个检验
+    name = test_name(len(groups))
+    stat_col = "t 值" if len(groups) == 2 else "F 值"
+    rows = []
+    for k, g in a[a["组别"].isin(groups)].groupby(KEY_COLS, dropna=False):
+        row = dict(zip(KEY_COLS, k))
+        row["检验"] = name
+        values = []
+        for grp in groups:
+            v = g.loc[g["组别"] == grp, m].to_numpy(float)
+            v = v[np.isfinite(v)]
+            values.append(v)
+            row[f"{grp} 平均"] = v.mean() if len(v) else np.nan
+            row[f"{grp} SEM"] = v.std(ddof=1) / np.sqrt(len(v)) if len(v) > 1 else np.nan
+            row[f"{grp} 动物数"] = len(v)
+        statistic, df, p, note = _test_region(values)
+        row.update({stat_col: statistic, "自由度": df, "p 值": p,
+                    "显著": "是" if np.isfinite(p) and p < params.alpha else "", "说明": note})
+        rows.append(row)
+    comp = pd.DataFrame(rows)
     if not comp.empty:
-        _apply_fdr(comp, params.alpha)
+        comp = comp.sort_values("p 值", kind="stable", na_position="last").reset_index(drop=True)
     note = dapi_note(a, m)
     if note is not None:
         gsum = gsum.merge(note, on=KEY_COLS, how="left") if not gsum.empty else gsum
         comp = comp.merge(note, on=KEY_COLS, how="left") if not comp.empty else comp
     for t in (gsum, comp):
         for col in t.columns:
-            if pd.api.types.is_float_dtype(t[col]):
-                if col not in ("p 值", "q 值 (FDR 校正)"):
-                    t[col] = t[col].round(3)
+            if pd.api.types.is_float_dtype(t[col]) and col != "p 值":
+                t[col] = t[col].round(3)
     return gsum, comp
 
 
@@ -303,34 +280,12 @@ def _plt():
 GROUP_COLORS = ["#7f7f7f", "#d62728", "#1f77b4", "#2ca02c", "#9467bd", "#ff7f0e"]
 
 
-def volcano_plot(comp: pd.DataFrame, metric: str, path, alpha=0.05, label_top=12):
-    plt = _plt()
-    fig, ax = plt.subplots(figsize=(7.5, 6))
-    x = comp["log2 倍数变化"].to_numpy(float)
-    y = -np.log10(comp["p 值"].to_numpy(float).clip(1e-300))
-    sig = comp["显著"].eq("是").to_numpy()
-    ax.scatter(x[~sig], y[~sig], s=12, c="#b0b0b0", label="不显著")
-    ax.scatter(x[sig & (x > 0)], y[sig & (x > 0)], s=18, c="#d62728", label=f"升高（q<{alpha}）")
-    ax.scatter(x[sig & (x < 0)], y[sig & (x < 0)], s=18, c="#1f77b4", label=f"降低（q<{alpha}）")
-    top = comp.assign(_y=y).sort_values("_y", ascending=False).head(label_top)
-    for _, r in top.iterrows():
-        ax.annotate(str(r["脑区缩写"]), (r["log2 倍数变化"], r["_y"]), fontsize=8, xytext=(3, 2), textcoords="offset points")
-    ax.axvline(0, c="k", lw=0.5)
-    ax.set_xlabel("log2 倍数变化（实验组 / 对照组）")
-    ax.set_ylabel("-log10(p)")
-    ax.set_title(f"{comp['比较'].iloc[0]}：{metric}", fontsize=11)
-    ax.legend(fontsize=8, frameon=False)
-    fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
-
-
 def bar_plot(animal: pd.DataFrame, comp: pd.DataFrame, params: StatsParams, metric: str, path, n=15):
     """显著（或 p 最小）的前 n 个脑区：各组平均值 ± SEM，叠加每只动物的点。"""
     plt = _plt()
     regions = comp.sort_values("p 值").drop_duplicates("脑区缩写").head(n)["脑区缩写"].tolist()
     a = animal[(animal["半脑"] == params.hemisphere) & animal["脑区缩写"].isin(regions)]
-    groups = sorted(a["组别"].unique().tolist())
-    ctrl = params.control if params.control in groups else groups[0]
-    groups = [ctrl] + [g for g in groups if g != ctrl]
+    groups = ordered_groups(sorted(a["组别"].unique().tolist()), params.control)
     fig, ax = plt.subplots(figsize=(max(7, len(regions) * 0.75 + 2), 5))
     w = 0.8 / max(len(groups), 1)
     rng = np.random.default_rng(0)
@@ -347,7 +302,7 @@ def bar_plot(animal: pd.DataFrame, comp: pd.DataFrame, params: StatsParams, metr
         ax.bar(xs, means, w * 0.9, yerr=sems, capsize=2, color=GROUP_COLORS[gi % len(GROUP_COLORS)],
                alpha=0.8, label=grp)
     for ri, reg in enumerate(regions):
-        q = comp[comp["脑区缩写"] == reg]["q 值 (FDR 校正)"].min()
+        q = comp[comp["脑区缩写"] == reg]["p 值"].min()
         star = "***" if q < 0.001 else "**" if q < 0.01 else "*" if q < params.alpha else ""
         if star:
             top = a[a["脑区缩写"] == reg][metric].max()
@@ -355,14 +310,15 @@ def bar_plot(animal: pd.DataFrame, comp: pd.DataFrame, params: StatsParams, metr
     ax.set_ylim(0, ax.get_ylim()[1] * 1.12)
     ax.set_xticks(range(len(regions))); ax.set_xticklabels(regions, rotation=45, ha="right")
     ax.set_ylabel(metric)
-    ax.set_title(f"差异最明显的 {len(regions)} 个脑区（{params.hemisphere}；* q<{params.alpha}，** q<0.01，*** q<0.001）", fontsize=10)
+    ax.set_title(f"p 值最小的 {len(regions)} 个脑区（{params.hemisphere}，{test_name(len(groups)).split('（')[0]}；"
+                 f"* p<{params.alpha}，** p<0.01，*** p<0.001）", fontsize=10)
     ax.legend(frameon=False)
     fig.tight_layout(); fig.savefig(path, dpi=150); plt.close(fig)
 
 
 @project_atlas
 def run_group_stats(project, out_dir, params: StatsParams, region_sec: pd.DataFrame | None = None, progress=None):
-    """计算并保存：组间统计.xlsx + 火山图 + 柱状图。返回 (输出文件夹, 摘要文字, 图片路径列表)。"""
+    """计算并保存：组间统计.xlsx + 脑区热图 + 柱状图。返回 (输出文件夹, 摘要文字, 图片路径列表)。"""
     from pathlib import Path
     from .export import build_tables, _write_xlsx
     out_dir = Path(out_dir); out_dir.mkdir(parents=True, exist_ok=True)
@@ -399,7 +355,7 @@ def run_group_stats(project, out_dir, params: StatsParams, region_sec: pd.DataFr
     if eligible.empty:
         raise ValueError("指定半脑、脑区和最小面积范围内没有可纳入的动物数据。")
     gsum, comp = _compare_eligible(eligible, params, metric, groups)
-    overall = _overall_comparison(eligible, groups, params) if len(groups) >= 3 else pd.DataFrame()
+    groups = ordered_groups(groups, control)
     n_by_group = (eligible.loc[np.isfinite(eligible[metric]), :].groupby("组别")["动物"]
                   .nunique().reindex(groups, fill_value=0))
     show = eligible.copy()
@@ -408,55 +364,44 @@ def run_group_stats(project, out_dir, params: StatsParams, region_sec: pd.DataFr
             show[c] = show[c].round(3)
     info = pd.DataFrame([
         ("比较指标", metric), ("组别数量", len(groups)),
-        ("与对照组比较", "Welch t 检验" if params.test == "welch" else "Mann-Whitney U 检验"),
-        ("多重比较校正", "使用 Benjamini-Hochberg 分别校正两类检验：各脑区的总体检验，以及跨脑区和组别的对照比较。"),
+        ("统计方法", test_name(len(groups)) + "：每个脑区单独检验一次，所有组一起比较"),
+        ("p 值", "报告原始 p 值，未做多重比较校正"),
         ("统计单位", "动物（同一动物的多张脑片先合并：细胞数相加、面积相加，再算密度）"),
-        ("对照组", control), ("半脑", params.hemisphere),
+        ("对照组", control), ("组别顺序", "、".join(groups)), ("半脑", params.hemisphere),
         ("纳入条件", f"该动物在该脑区面积 ≥ {params.min_area_mm2} mm²"),
         ("脑区范围", _RS.describe(params.region_set, params.max_depth, region_ids=params.region_ids)),
         *_RS.selection_details(params.region_set, params.region_ids),
-        ("显著标准", f"q < {params.alpha}"),
-    ] + ([("多组总体检验", "Welch ANOVA" if params.test == "welch" else "Kruskal–Wallis H")]
-         if len(groups) >= 3 else [])
-      + [(f"组 {g} 有效动物数", int(n)) for g, n in n_by_group.items()], columns=["项目", "内容"])
+        ("显著标准", f"p < {params.alpha}"),
+    ] + [(f"组 {g} 有效动物数", int(n)) for g, n in n_by_group.items()], columns=["项目", "内容"])
     xlsx = out_dir / "组间统计.xlsx"
-    tables = {"多组总体检验": overall} if len(groups) >= 3 else {}
-    tables.update({"组间比较": comp, "按组汇总": gsum, "按动物×脑区": show, "统计方法": info})
+    tables = {"组间比较": comp, "按组汇总": gsum, "按动物×脑区": show, "统计方法": info}
     _write_xlsx(tables, xlsx)
     from .workflow_status import record_table_output
     record_table_output(project, "group", covered)
     if progress:
         progress(2, 3, "正在画图…")
     figs = []
-    if not comp.empty:
-        import re
-        for k, (other, c) in enumerate(comp.dropna(subset=["p 值"]).groupby("比较组", sort=False), 1):
-            label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", f"{other} vs {control}")
-            safe = f"{k:02d}_{label[:60]}"
-            p1 = out_dir / f"火山图_{safe}.png"; volcano_plot(c, metric, p1, params.alpha); figs.append(p1)
-            p2 = out_dir / f"柱状图_{safe}.png"
-            bar_plot(eligible[eligible["组别"].isin([control, other])], c, params, metric, p2)
-            figs.append(p2)
+    if not comp.empty and comp["p 值"].notna().any():
+        p2 = out_dir / "柱状图.png"
+        bar_plot(eligible, comp.dropna(subset=["p 值"]), params, metric, p2)
+        figs.append(p2)
     if not gsum.empty:
         from .heatmap import heatmap_figure, default_ap_levels
         levels = default_ap_levels(project)
-        observed = set(gsum["组别"])
-        others = [g for g in groups if g != control and g in observed]
+        observed = [g for g in groups if g in set(gsum["组别"])]
         heatmaps = []
-        for start in range(0, max(1, len(others)), 2):
-            page = [control, *others[start:start + 2]]
-            name = f"脑区热图_{start // 2 + 1:02d}.png" if len(others) > 2 else "脑区热图.png"
+        pages = [observed[i:i + 4] for i in range(0, len(observed), 4)] or [observed]
+        for i, page in enumerate(pages, 1):
+            name = f"脑区热图_{i:02d}.png" if len(pages) > 1 else "脑区热图.png"
             path = out_dir / name
-            heatmap_figure(gsum[gsum["组别"].isin(page)], comp, metric, control, levels, path, params.alpha)
+            heatmap_figure(gsum[gsum["组别"].isin(page)], page, metric, levels, path)
             heatmaps.append(path)
         figs = heatmaps + figs
+    tested = int(comp["p 值"].notna().sum()) if not comp.empty else 0
     nsig = int((comp["显著"] == "是").sum()) if not comp.empty else 0
     summary = (f"{len(groups)} 个组（" + "，".join(f"{g} {int(n)} 只" for g, n in n_by_group.items()) + "），"
-               f"与对照组的比较中有 {nsig} 项达到 q<{params.alpha}。")
-    if len(groups) >= 3:
-        tested = int(overall["p 值"].notna().sum()) if not overall.empty else 0
-        significant = int(overall["显著"].eq("是").sum()) if not overall.empty else 0
-        summary += f"\n{tested} 个脑区完成多组总体检验，{significant} 个达到 q<{params.alpha}。"
+               f"{test_name(len(groups)).split('（')[0]}：{tested} 个脑区完成检验，{nsig} 个 p<{params.alpha}"
+               "（原始 p 值，未校正）。")
     if (n_by_group < 3).any():
         summary += "\n注意：有的组少于 3 只动物，统计结果不可靠，仅供参考。"
     for w in warns:
