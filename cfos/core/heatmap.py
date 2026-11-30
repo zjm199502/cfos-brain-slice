@@ -1,4 +1,4 @@
-"""脑区热图：把每个脑区的数值（各组平均密度、组间倍数变化）画回 CCFv3 冠状切面上。
+"""脑区热图：把每个脑区的数值（各组平均值）画回 CCFv3 冠状切面上。
 
 每个像素属于图谱中最细的脑区；如果这个脑区没有统计结果（例如太小被排除，或导出时只到某一级），
 就用它最近的、有结果的上级脑区的数值，所以图上不会出现空洞。
@@ -69,27 +69,20 @@ def _rgba(img, inside, cmap, vmin, vmax):
     return rgba
 
 
-def heatmap_figure(gsum: pd.DataFrame, comp: pd.DataFrame, metric: str, control: str, ap_levels, path,
-                   alpha=0.05):
-    """每行一个前后位置；每列一个组的平均值（同一色标），最后一列为与对照组相比的 log2 倍数变化（只给显著的脑区上色）。"""
+def heatmap_figure(gsum: pd.DataFrame, groups, metric: str, ap_levels, path):
+    """每行一个前后位置；每列一个组的平均值（同一色标）。"""
     from .stats import _plt
     plt = _plt()
-    groups = [control] + sorted(g for g in gsum["组别"].unique() if g != control)
+    groups = [g for g in groups if g in set(gsum["组别"])]
     luts = [value_lut(dict(zip(gsum[gsum["组别"] == g]["脑区缩写"], gsum[gsum["组别"] == g]["平均值"])))
             for g in groups]
     vals = np.concatenate([l[np.isfinite(l)] for l in luts]) if luts else np.array([0.0])
     vmax = float(np.nanpercentile(vals, 98)) if len(vals) else 1.0
-    comps = []
-    for g in groups[1:] if comp is not None and not comp.empty else []:
-        c = comp[comp["比较"] == f"{g} vs {control}"]
-        fc = np.where(c["q 值 (FDR 校正)"] < alpha, c["log2 倍数变化"], np.nan)
-        comps.append((g, value_lut(dict(zip(c["脑区缩写"], fc)), keep_nan=True)))
-    ncol = len(groups) + len(comps)
-    fig, axes = plt.subplots(len(ap_levels), ncol, figsize=(2.6 * ncol + 0.8, 2.1 * len(ap_levels) + 0.6),
-                             squeeze=False)
+    ncol = max(len(groups), 1)
+    width = 2.6 * ncol + 2.2
+    fig, axes = plt.subplots(len(ap_levels), ncol, figsize=(width, 2.1 * len(ap_levels) + 0.6), squeeze=False)
     cmap = plt.get_cmap("magma").copy(); cmap.set_bad("#e8e8e8")
-    dcmap = plt.get_cmap("RdBu_r").copy(); dcmap.set_bad("#e8e8e8")
-    im1 = im2 = None
+    im1 = None
     for ri, ap in enumerate(ap_levels):
         lab, hemi = coronal_slice(ap)
         inside = lab > 0
@@ -98,29 +91,22 @@ def heatmap_figure(gsum: pd.DataFrame, comp: pd.DataFrame, metric: str, control:
         crop = (slice(max(ys.min() - 3, 0), ys.max() + 4), slice(max(xs.min() - 3, 0), xs.max() + 4)) if len(ys) else (slice(None), slice(None))
         for ci in range(ncol):
             ax = axes[ri, ci]; ax.axis("off")
-            if ci < len(groups):
-                img = luts[ci][lab].astype(float)
-                img[~inside] = np.nan
-                im1 = ax.imshow(np.ma.masked_invalid(img[crop]), cmap=cmap, vmin=0, vmax=vmax, interpolation="nearest")
-                ax.imshow(_rgba(img, inside, cmap, 0, vmax)[crop], interpolation="nearest")
-                title = groups[ci]
-            else:
-                g, lut = comps[ci - len(groups)]
-                img = lut[lab].astype(float)
-                img[~inside] = np.nan
-                im2 = ax.imshow(np.ma.masked_invalid(img[crop]), cmap=dcmap, vmin=-2, vmax=2, interpolation="nearest")
-                ax.imshow(_rgba(img, inside, dcmap, -2, 2)[crop], interpolation="nearest")
-                title = f"{g} / {control}\n(log2 倍数，仅显著)"
+            if ci >= len(luts):
+                continue
+            img = luts[ci][lab].astype(float)
+            img[~inside] = np.nan
+            im1 = ax.imshow(np.ma.masked_invalid(img[crop]), cmap=cmap, vmin=0, vmax=vmax, interpolation="nearest")
+            ax.imshow(_rgba(img, inside, cmap, 0, vmax)[crop], interpolation="nearest")
             e = np.zeros(lab.shape + (4,)); e[edge] = (1, 1, 1, 0.5)
             ax.imshow(e[crop], interpolation="nearest")
             if ri == 0:
-                ax.set_title(title, fontsize=10)
+                ax.set_title(groups[ci], fontsize=10)
         axes[ri, 0].text(-0.08, 0.5, f"Bregma\n{ap:+.2f} mm", transform=axes[ri, 0].transAxes,
                          ha="right", va="center", fontsize=9)
-    fig.subplots_adjust(left=0.1, right=0.86, top=1 - 0.9 / fig.get_figheight(), bottom=0.03, wspace=0.05, hspace=0.12)
+    left, right = 0.9 / width, 1 - 1.2 / width        # 左边留给 Bregma 标注、右边留给色标（按英寸算，列数少时也不裁切）
+    fig.subplots_adjust(left=left, right=right, top=1 - 0.9 / fig.get_figheight(), bottom=0.03, wspace=0.05, hspace=0.12)
     if im1 is not None:
-        cax = fig.add_axes([0.88, 0.55, 0.015, 0.35]); fig.colorbar(im1, cax=cax).set_label(metric, fontsize=8)
-    if im2 is not None:
-        cax = fig.add_axes([0.88, 0.1, 0.015, 0.35]); fig.colorbar(im2, cax=cax).set_label("log2 倍数变化", fontsize=8)
-    fig.suptitle(f"{metric}（灰色 = 无数据或不显著）", fontsize=11, y=0.995)
+        cax = fig.add_axes([right + 0.2 / width, 0.3, 0.12 / width, 0.4])
+        fig.colorbar(im1, cax=cax).set_label(metric, fontsize=8)
+    fig.suptitle(f"各组平均值：{metric}（灰色 = 无数据）", fontsize=11, y=0.995)
     fig.savefig(path, dpi=130); plt.close(fig)
