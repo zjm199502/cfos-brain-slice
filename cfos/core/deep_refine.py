@@ -17,7 +17,7 @@ from __future__ import annotations
 import numpy as np
 from scipy import ndimage as ndi
 
-from . import registration as R
+from . import cancel, registration as R
 
 ROUNDS = 2
 GRID_UM = (320.0, 480.0)  # B-spline control-point spacing; the wider grid is tried when the first folds
@@ -293,6 +293,7 @@ def _bspline(fixed, moving, fixed2, moving2, grid_px, w_outline=.3, iters=400, p
     bs["ImageSampler"] = ["RandomCoordinate"] * n
     po.AddParameterMap(bs)
     m.SetParameterObject(po); m.SetLogToConsole(False)
+    cancel.check()
     with tempfile.TemporaryDirectory(prefix="fos-landmarks-") as tmp:
         if points:
             _write_points(f"{tmp}/fixed.txt", [p[0] for p in points])
@@ -454,6 +455,7 @@ def layer_pull(reg, field, density, mask, pixel_um, class_field=_SAME):
     cur = field
     jac_floor = min(MIN_JACOBIAN, R.min_jacobian(field) if field is not None else 1.)
     for _ in range(PULL_ROUNDS):
+        cancel.check()
         lab = labels_for(cur)
         num = np.zeros((2, H, W), np.float32); den = np.zeros((H, W), np.float32)
         for pts, key in groups:
@@ -538,6 +540,7 @@ def texture_refine(reg, image_oriented, mask_oriented, prior_warp, pixel_um, lan
     fixed_outline = ndi.gaussian_filter(mask.astype(np.float32), 2)
     field, lab, synth = prior_warp, lab0, synth0
     for _ in range(ROUNDS):
+        cancel.check()
         moving_outline = ndi.gaussian_filter((lab > 0).astype(np.float32), 2)
         candidate = None
         # Landmarks in the current moving frame: the point that the current field sends to the atlas target.
@@ -628,8 +631,10 @@ def search_plane(reg, image_oriented, mask_oriented, prior_warp, pixel_um, round
     probe = lambda values: R.Registration(**{**reg.__dict__, **values, "control_points": [],
                                             "nonlinear": prior_warp is not None})
     texture, bright = texture_setup(reg, density, mask, prior_warp, pixel_um, SEARCH_TEXTURE)
-    score = lambda r: texture_score(r, density, mask, interior, prior_warp, texture=texture, bright=bright,
-                                    pixel_um=pixel_um)
+    def score(r):
+        cancel.check()
+        return texture_score(r, density, mask, interior, prior_warp, texture=texture, bright=bright,
+                             pixel_um=pixel_um)
     base = best_score = score(probe(best))
     steps = {"ap_auto": (4., 2., 1.), "tilt_dv": (2., 1., .5), "tilt_ml": (2., 1., .5)}
     limits = {"ap_auto": 16., "tilt_dv": 8., "tilt_ml": 8.}

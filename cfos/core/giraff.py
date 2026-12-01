@@ -1,7 +1,7 @@
 """Single-section giRAff-style NiftyReg localization in the selected native atlas reference."""
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import os
 import sys
@@ -14,6 +14,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 from skimage.metrics import normalized_mutual_information
 
+from . import cancel
 from .atlas import load_atlas
 from .atlas_choice import STAM
 
@@ -123,6 +124,7 @@ def fit(image_u8, mask, pixel_um, progress=None, cancelled=None, *, atlas=STAM):
     def check_cancelled():
         if cancelled and cancelled():
             raise InterruptedError
+        cancel.check()
 
     with tempfile.TemporaryDirectory(prefix="fosfolio-giraff-") as tmp:
         root = Path(tmp)
@@ -160,11 +162,12 @@ def fit(image_u8, mask, pixel_um, progress=None, cancelled=None, *, atlas=STAM):
                     command = [str(NIFTYREG), "-ref", str(fixed_file), "-flo", str(target),
                                "-omp", "1", mode, "-inaff", str(init), "-aff", str(result),
                                "-res", str(d / "res.nii")]
-                    proc = subprocess.run(command, cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    if proc.returncode:
-                        raise RuntimeError(f"NiftyReg 配准失败（{proc.returncode}）："
-                                           + proc.stderr.decode(errors="replace")[-350:])
+                    # 取消时马上结束正在运行的 NiftyReg（不等这一个冠状面算完）
+                    code, err = cancel.run_process(
+                        command, cancelled, cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    if code:
+                        raise RuntimeError(f"NiftyReg 配准失败（{code}）：" + err.decode(errors="replace")[-350:])
                     affine = np.loadtxt(result)
                     if (affine.shape != (4, 4) or not np.isfinite(affine).all()
                             or np.linalg.det(affine[:2, :2]) <= 0):
@@ -186,9 +189,10 @@ def fit(image_u8, mask, pixel_um, progress=None, cancelled=None, *, atlas=STAM):
         def run(stage, total, offset):
             nonlocal best
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                jobs = [pool.submit(evaluate, z, o) for z, o in stage]
+                job_fn = cancel.bind(evaluate)
+                jobs = [pool.submit(job_fn, z, o) for z, o in stage]
                 try:
-                    for done, job in enumerate(as_completed(jobs), start=1):
+                    for done, job in enumerate(cancel.as_completed(jobs, cancelled), start=1):
                         for candidate in job.result():
                             candidates.append(candidate)
                             # Include deterministic tie breakers since candidates arrive asynchronously.

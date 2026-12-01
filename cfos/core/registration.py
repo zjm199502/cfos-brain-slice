@@ -12,6 +12,7 @@ import numpy as np
 from scipy import ndimage as ndi
 
 from .atlas import Plane, sample_plane, load_atlas, edit_coords, native_mm
+from . import cancel
 from .atlas_choice import CCF, STAM
 from .sections import Section, tissue_mask
 from .slide_io import Slide
@@ -261,7 +262,19 @@ def refit_outline(reg, image, mask, results_dir, pixel_um, search_plane=False, a
     """外轮廓贴合，随后（CCFv3）用 DAPI 纹理贴合深部结构；有标志点时再以标志点为硬约束精细贴合。
     search_plane=True 时先微调切面（前后位置、背腹/左右倾斜）；只在自动配准时使用，不覆盖手动调整过的切面。
     ap_bounds=(lo, hi)：前后微调允许的范围（体素，相对当前 ap_auto），由同一动物的切片顺序给出（series.position_series）。
-    不含标志点的结果另存为 base_warp_file，删除标志点时不用重新贴合。返回标志点贴合的报告（没有标志点时为 None）。"""
+    不含标志点的结果另存为 base_warp_file，删除标志点时不用重新贴合。返回标志点贴合的报告（没有标志点时为 None）。
+    中途取消（InterruptedError）时 reg 恢复原样，不会留下改了一半的配准。"""
+    import copy
+    saved = copy.deepcopy(reg.__dict__)
+    try:
+        return _refit_outline(reg, image, mask, results_dir, pixel_um, search_plane, ap_bounds)
+    except InterruptedError:
+        reg.__dict__.clear()
+        reg.__dict__.update(saved)
+        raise
+
+
+def _refit_outline(reg, image, mask, results_dir, pixel_um, search_plane, ap_bounds):
     h, w = image.shape
     landmarks = list(reg.landmarks) if reg.fit_atlas in DEEP_ATLASES and not reg.control_points else []
     warp, reg.metrics = _outline_warp(reg, image, mask, pixel_um)
@@ -495,6 +508,7 @@ def _elastix(fixed, moving, fixed2=None, moving2=None, grid=NL_GRID, w2=NL_TEXTU
     if bspline:
         po.AddParameterMap(bs)
     m.SetParameterObject(po); m.SetLogToConsole(False)
+    cancel.check()
     m.UpdateLargestPossibleRegion()
     return _deformation_field(itk, moving, m.GetTransformParameterObject())
 
@@ -502,6 +516,7 @@ def _elastix(fixed, moving, fixed2=None, moving2=None, grid=NL_GRID, w2=NL_TEXTU
 def _deformation_field(itk, moving, parameters):
     """transformix 会把 deformationField.nii 写进输出目录；不指定时写进当前目录。
     从 Finder 启动的 App 当前目录是只读的“/”，此前每次非线性贴合都会因此失败，所以显式给一个临时目录。"""
+    cancel.check()
     image = itk.image_view_from_array(np.ascontiguousarray(moving, dtype=np.float32))
     with tempfile.TemporaryDirectory(prefix="fos-transformix-") as tmp:
         t = itk.TransformixFilter[type(image)].New()
@@ -512,6 +527,7 @@ def _deformation_field(itk, moving, parameters):
         t.SetOutputDirectory(tmp)
         t.UpdateLargestPossibleRegion()
         f = np.array(itk.array_from_image(t.GetOutputDeformationField()), copy=True)  # (H, W, 2)，像素，(x, y)
+    cancel.check()
     return f[..., 0].astype(np.float32), f[..., 1].astype(np.float32)
 
 
@@ -550,6 +566,8 @@ def _nonlinear_fit(reg: Registration, mask_oriented: np.ndarray, img_oriented: n
         for grid in NL_GRIDS:
             try:
                 w = _elastix(fixed, moving, f2, m2, grid=grid)
+            except InterruptedError:
+                raise
             except Exception:  # noqa: BLE001
                 import traceback
                 log.warning("DAPI 纹理贴合失败，改用只用轮廓\n%s", traceback.format_exc())

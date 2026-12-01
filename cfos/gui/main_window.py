@@ -199,7 +199,7 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
         # 底部进度条
         self.progress = QProgressBar(); self.progress.setMaximumWidth(360); self.progress.hide()
         self.cancel_btn = QPushButton("取消"); self.cancel_btn.hide()
-        self.cancel_btn.clicked.connect(lambda: self.task and self.task.cancel())
+        self.cancel_btn.clicked.connect(self._cancel_task)
         self.statusBar().addPermanentWidget(self.progress)
         self.statusBar().addPermanentWidget(self.cancel_btn)
         self.statusBar().messageChanged.connect(self._log_step_message)
@@ -394,11 +394,12 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
 
             export_task.finished.connect(unlock_export)
         self.device_box.set_busy(True)
-        self.progress.setRange(0, 0); self.progress.show(); self.cancel_btn.show()
+        self.progress.setRange(0, 0); self.progress.show()
+        self.cancel_btn.setText("取消"); self.cancel_btn.setEnabled(True); self.cancel_btn.show()
         self.statusBar().showMessage(label)
 
         def prog(done, total, text):
-            if self.task is not task or self._after_task is not None:
+            if self.task is not task or self._after_task is not None or task.is_cancelled():
                 return
             self.monitor.report(done, total, text)
             self.progress.setRange(0, max(total, 1)); self.progress.setValue(done)
@@ -442,6 +443,15 @@ class MainWindow(ClearResultsMixin, ProcessingScopeMixin, UpdateMixin, TeachingM
             self.task.finished.connect(self._refresh_project_progress, Qt.QueuedConnection)
         self.task.finished.connect(self._finish_transition, Qt.QueuedConnection)
         self.task.start()
+
+    def _cancel_task(self):
+        """点“取消”后马上给出反馈；耗时计算会在下一次检查时停下（通常不到 1 秒，见 core/cancel.py）。"""
+        if self.task is None or not self.task.isRunning() or self.task.is_cancelled():
+            return
+        self.task.cancel()
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setText("正在取消…")
+        self.statusBar().showMessage("正在取消，马上停止当前任务…")
 
     def _when_task_stops(self, action):
         if self.task is not None and self.task.isRunning():
