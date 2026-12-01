@@ -27,8 +27,11 @@ class Task(QThread):
         self.progress.emit(int(done), int(total), text)
 
     def run(self):
+        from ..core import cancel
         try:
-            res = self.fn(self, *self.args, **self.kwargs)
+            # elastix 等耗时计算会在每一步检查这里登记的取消状态（core/cancel.py）
+            with cancel.scope(self.is_cancelled):
+                res = self.fn(self, *self.args, **self.kwargs)
             self.finished_ok.emit(res)
         except InterruptedError:
             self.failed.emit("任务已取消。")

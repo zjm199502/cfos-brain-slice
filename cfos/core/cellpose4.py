@@ -108,8 +108,10 @@ class _Worker:
         self.proc.stdin.flush()
         while True:
             if cancel is not None and cancel():
+                # 关闭输入后工作进程会自己退出；1 秒内没退出就直接结束它，不让界面等 PyTorch 算完
                 self.close()
-                self.proc.wait(timeout=15)
+                from .cancel import kill
+                kill(self.proc, grace_s=1.0)
                 raise InterruptedError("已取消 Cellpose 识别")
             try:
                 line = self.responses.get(timeout=0.1)

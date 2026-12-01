@@ -105,26 +105,35 @@ def run(project, targets, nuc, nonlinear=True, refine=True, unify=False, progres
             R.refit_outline(reg, image, mask, project.results_dir, pixel_um, search_plane=True, ap_bounds=bounds)
 
         n_jobs = refit_workers(len(new))
-        if n_jobs <= 1:
-            for k, (key, reg) in enumerate(new.items()):
+        # 贴合放在线程池里，任务线程只负责等待：点“取消”后立即返回，不等正在算的那一步 elastix。
+        # 还在算的线程会在下一步检查时自己停下（core/cancel.py），结果不会写进项目
+        # （只可能多留下一个没人引用的位移场文件）。出错时其余脑片同样停下。
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from . import cancel
+        stop = Event()
+        R._itk()                    # 先在这里加载一次，避免各线程同时加载
+        deep_refine.nissl_volume()
+
+        def job(k, key, reg):
+            if n_jobs <= 1:
                 say(k, len(new), f"正在贴合 {atlas} {key[1]}…")
-                refit(key, reg)
-        else:
-            # 多张脑片同时贴合（elastix 和 numpy 计算时不占 Python 全局锁）：4 核电脑上约快 1.5 倍。
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-            R._itk()                    # 先在这里加载一次，避免各线程同时加载
-            deep_refine.nissl_volume()
+            refit(key, reg)
+        job = cancel.bind(job, stop.is_set, cancelled)
+        if n_jobs > 1:
             say(0, len(new), f"正在贴合 {atlas}（{n_jobs} 张同时进行）…")
-            with ThreadPoolExecutor(n_jobs, thread_name_prefix="cfos-refit") as pool:
-                futures = {pool.submit(refit, key, reg): key for key, reg in new.items()}
-                try:
-                    for k, fut in enumerate(as_completed(futures), 1):
-                        fut.result()
-                        say(k, len(new), f"正在贴合 {atlas}：已完成 {futures[fut][1]}（{k}/{len(new)}）")
-                except BaseException:
-                    for f in futures:
-                        f.cancel()
-                    raise
+        pool = ThreadPoolExecutor(n_jobs, thread_name_prefix="cfos-refit")
+        try:
+            futures = {pool.submit(job, k, key, reg): key for k, (key, reg) in enumerate(new.items())}
+            for k, fut in enumerate(cancel.as_completed(futures, cancelled), 1):
+                fut.result()
+                if n_jobs > 1:
+                    say(k, len(new), f"正在贴合 {atlas}：已完成 {futures[fut][1]}（{k}/{len(new)}）")
+        except BaseException:
+            stop.set()
+            raise
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
     for key, reg in new.items():
         reg.warnings = list(reg.warnings) + joint["notes"].get(key, []) + chosen["notes"].get(key, [])
         if key in joint["notes"] or key in joint["bounds"]:
